@@ -326,6 +326,35 @@ def test_resolution_uncertainty_does_not_write_halt(monkeypatch, tmp_path):
     w.submit.assert_not_awaited()
 
 
+@pytest.mark.parametrize("sequence", [
+    ("unknown", "loss", "loss"),
+    ("loss", "loss", "unknown", "loss"),
+    ("pending", "loss", "loss"),
+])
+def test_resolution_pending_names_unreconciled_round_and_operator_command(monkeypatch, tmp_path, sequence):
+    _env(monkeypatch, POLY_MAX_CONSECUTIVE_LOSSES="3", POLY_MAX_DAILY_LOSS="30")
+    w = _wire(monkeypatch, tmp_path)
+    for i, status in enumerate(sequence):
+        start = START - (20 - i) * 300
+        w.ledger.reserve(start, Decimal("1.10"), Decimal(30), now=start, outcome="UP", notional="1.00")
+        if status == "loss":
+            w.ledger.resolve(start, "matched")
+        elif status == "unknown":
+            w.ledger.finish(start, None)
+        w.ledger.cache_winner(start, "DOWN")
+    unresolved = START - (20 - next(i for i, status in enumerate(sequence) if status != "loss")) * 300
+
+    result = _buy()
+
+    assert result["code"] == "resolution_pending"
+    assert result["blocking_rounds"] == [unresolved]
+    assert f"python -m polymarket_mcp.ledger_admin resolve {unresolved}" in result["message"]
+    assert "matched|no_fill" in result["message"]
+    assert halt.read() is None
+    assert w.ledger.claim(START) is None
+    w.submit.assert_not_awaited()
+
+
 def test_rejects_when_known_loss_and_next_buy_exceed_headroom(monkeypatch, tmp_path):
     _env(monkeypatch, POLY_MAX_DAILY_LOSS="1.25")
     w = _wire(monkeypatch, tmp_path)

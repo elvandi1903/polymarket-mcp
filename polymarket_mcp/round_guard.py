@@ -305,6 +305,8 @@ def loss_report(rows: list[dict], resolutions: dict[int, str | None], *,
     losses = confirmed_losses = Decimal(0)
     streak = confirmed_streak = counted = 0
     last_loss_round = None
+    daily_uncertain = []
+    streak_uncertain = []
     for row in sorted(rows, key=lambda r: r["round"]):
         start = row["round"]
         status = row["status"]
@@ -316,16 +318,25 @@ def loss_report(rows: list[dict], resolutions: dict[int, str | None], *,
         known_match = status == "matched" and winner in _SIDES and outcome in _SIDES
         if known_match and outcome == winner:
             streak = confirmed_streak = 0
+            streak_uncertain.clear()
             last_loss_round = None
             continue
         making = Decimal(row.get("making") or "0") if status == "matched" else Decimal(0)
         amount = making if making > 0 else Decimal(row.get("notional") or row["amount"])
+        steps = []
+        if status in ("pending", "unknown"):
+            steps.append(f"resolve {start} matched|no_fill")
+        if winner not in _SIDES and (status == "matched" or steps):
+            steps.append(f"settle {start} UP|DOWN")
         if day is None or row.get("day", day_of(start)) == day:
             losses += amount
             if known_match:
                 confirmed_losses += amount
+            else:
+                daily_uncertain.append((start, steps))
         if row.get("streak_marked"):
             streak = confirmed_streak = 0
+            streak_uncertain.clear()
             last_loss_round = None
             continue
         streak += 1
@@ -334,6 +345,7 @@ def loss_report(rows: list[dict], resolutions: dict[int, str | None], *,
             last_loss_round = start
         else:
             confirmed_streak = 0
+            streak_uncertain.append((start, steps))
     reasons = []
     if losses > max_daily_loss:
         reasons.append("daily_loss_limit")
@@ -345,6 +357,7 @@ def loss_report(rows: list[dict], resolutions: dict[int, str | None], *,
         "worst_case_daily_loss_usd": str(losses), "worst_case_consecutive_losses": streak,
         "confirmed_daily_loss_usd": str(confirmed_losses),
         "confirmed_consecutive_losses": confirmed_streak, "last_loss_round": last_loss_round,
+        "daily_uncertain": daily_uncertain, "streak_uncertain": streak_uncertain,
     }
 
 

@@ -1427,9 +1427,19 @@ async def place_btc5m_buy(outcome: str, max_price: str) -> dict:
     if known_loss + cfg.usd > cfg.max_daily_loss:
         return reject("loss_headroom", "daily loss plus the next BUY exceeds the UTC loss limit")
     possible_loss = decimal.Decimal(report["worst_case_daily_loss_usd"])
-    if (report["worst_case_consecutive_losses"] >= cfg.max_consecutive_losses
-            or possible_loss + cfg.usd > cfg.max_daily_loss):
-        return reject("resolution_pending", "unsettled rounds may exhaust a loss limit")
+    daily_blocked = possible_loss + cfg.usd > cfg.max_daily_loss
+    streak_blocked = report["worst_case_consecutive_losses"] >= cfg.max_consecutive_losses
+    if daily_blocked or streak_blocked:
+        blocking = dict(report["daily_uncertain"] if daily_blocked else [])
+        if streak_blocked:
+            blocking.update(report["streak_uncertain"])
+        rounds = sorted(blocking)
+        commands = [f"python -m polymarket_mcp.ledger_admin {step}"
+                    for window in rounds for step in blocking[window]]
+        message = f"Unsettled rounds may exhaust a loss limit; blocking rounds: {rounds}."
+        if commands:
+            message += f" After verifying the order or official winner, choose the applicable values: {'; '.join(commands)}."
+        return {**reject("resolution_pending", message), "blocking_rounds": rounds}
 
     try:
         async with asyncio.timeout(_BUY_TIMEOUT_S):
