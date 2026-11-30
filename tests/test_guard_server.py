@@ -110,6 +110,27 @@ def test_live_buy_blocked_before_lookup_or_signing(monkeypatch, batch):
     build_secure.assert_not_awaited()
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(("shares", "min_price", "reason"), [
+    ("1", "", "min_price"), ("1", "1", "min_price"), ("5.01", "0.50", "cap"),
+])
+def test_sell_rejects_missing_floor_or_oversized_order(monkeypatch, batch, shares, min_price, reason):
+    import json
+
+    monkeypatch.setattr(server, "_settings", lambda: Settings(allow_live=True))
+    monkeypatch.setattr(server, "_resolve_market", AsyncMock(return_value=(None, "111", "token_id", None)))
+    build_secure = AsyncMock(side_effect=AssertionError("invalid SELL entered execution"))
+    monkeypatch.setattr(server.clientmod, "build_secure_client", build_secure)
+    kwargs = {"market": "round", "outcome": "UP", "side": "SELL", "shares": shares, "min_price": min_price}
+
+    with pytest.raises(safety.ValidationError, match=reason):
+        if batch:
+            asyncio.run(server.place_batch_order(json.dumps([kwargs]), confirm=True))
+        else:
+            asyncio.run(server.place_market_order(**kwargs, confirm=True))
+    build_secure.assert_not_awaited()
+
+
 @pytest.mark.parametrize(("allow_live", "confirm"), [(False, True), (True, False)])
 def test_legacy_buy_dry_run_unchanged(monkeypatch, allow_live, confirm):
     monkeypatch.setattr(server, "_settings", lambda: Settings(allow_live=allow_live))

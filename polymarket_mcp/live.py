@@ -51,6 +51,7 @@ STALE_MS = 15000
 NO_EVENT_MS = 8000
 BUFFER_EVENTS = 200
 FALLBACK_COOLDOWN_S = 2.0
+FALLBACK_TIMEOUT_S = 2.0
 WATCHDOG_TICK_S = 5.0
 PREFETCH_LEAD_S = 30.0
 SUBSCRIBE_TIMEOUT_S = 2.0
@@ -82,6 +83,7 @@ DEFAULT_CONFIG = {
     "no_event_ms": _env_int("POLY_LIVE_NO_EVENT_MS", NO_EVENT_MS),
     "buffer_events": _env_int("POLY_LIVE_BUFFER_EVENTS", BUFFER_EVENTS),
     "fallback_cooldown_s": _env_float("POLY_LIVE_FALLBACK_COOLDOWN_S", FALLBACK_COOLDOWN_S),
+    "fallback_timeout_s": _env_float("POLY_LIVE_FALLBACK_TIMEOUT_S", FALLBACK_TIMEOUT_S),
     "watchdog_tick_s": _env_float("POLY_LIVE_WATCHDOG_TICK_S", WATCHDOG_TICK_S),
     "prefetch_lead_s": _env_float("POLY_LIVE_PREFETCH_LEAD_S", PREFETCH_LEAD_S),
     "subscribe_timeout_s": _env_float("POLY_LIVE_SUBSCRIBE_TIMEOUT_S", SUBSCRIBE_TIMEOUT_S),
@@ -118,6 +120,10 @@ def _dec_str(v: Any) -> str | None:
     return str(v)
 
 
+def _valid_window_start(start: int) -> bool:
+    return type(start) is int and start > 0 and start % 300 == 0
+
+
 @dataclass
 class AssetStream:
     """Per-asset durable state. snapshot is the ONLY authoritative book."""
@@ -149,6 +155,11 @@ class AssetStream:
     last_drop_count: int = 0
 
     ring: deque = field(default_factory=lambda: deque(maxlen=BUFFER_EVENTS))
+    _ready: asyncio.Future[Exception | None] | None = field(default=None, repr=False)
+    _reader_task: asyncio.Task | None = field(default=None, repr=False)
+    _releasing_handle: bool = field(default=False, repr=False)
+    _fallback_task: asyncio.Task | None = field(default=None, repr=False)
+    _last_fallback_at: float = field(default=float("-inf"), repr=False)
 
     def age_ms(self, now_ms: int | None = None) -> int:
         now = now_ms if now_ms is not None else _now_ms()
@@ -159,12 +170,15 @@ class AssetStream:
             raise ValueError("invalid_book_source")
         bids = getattr(payload, "bids", ()) or ()
         asks = getattr(payload, "asks", ()) or ()
+        tick = _dec_str(getattr(payload, "tick_size", None))
+        if tick is not None:
+            self.tick_size = tick
         self.book = {
             "bids": [{"price": _dec_str(x.price), "size": _dec_str(x.size)} for x in bids],
             "asks": [{"price": _dec_str(x.price), "size": _dec_str(x.size)} for x in asks],
             "hash": getattr(payload, "hash", None),
             "min_order_size": _dec_str(getattr(payload, "min_order_size", None)),
-            "tick_size": _dec_str(getattr(payload, "tick_size", None)),
+            "tick_size": tick,
             "neg_risk": getattr(payload, "neg_risk", None),
             "last_trade_price": _dec_str(getattr(payload, "last_trade_price", None)),
             "timestamp": getattr(payload, "timestamp", None),
@@ -177,6 +191,8 @@ class AssetStream:
         now = now_ms if now_ms is not None else _now_ms()
         if self.book is not None and self.book_received_at_ms:
             return now - self.book_received_at_ms
+        if self.book is None and self.invalidated:
+            return 10**15
         return self.age_ms(now)
 
     @staticmethod
@@ -353,11 +369,9 @@ class LiveBookManager:
             self.cfg.update(config)
         self._client: Any = None
         self._streams: dict[str, AssetStream] = {}
-        self._handles: dict[str, Any] = {}
-        self._reader_tasks: dict[str, asyncio.Task] = {}
+        self._teardowns: dict[str, asyncio.Task] = {}
         self._watchdog_task: asyncio.Task | None = None
-        self._watchdog_on = False
-        self._last_fallback_at = 0.0
+        self._closing: asyncio.Task | None = None
 
     # -- subscription lifecycle -------------------------------------------
     async def subscribe(
@@ -368,47 +382,84 @@ class LiveBookManager:
         window_start: int = 0,
         fresh_game: bool = True,
     ) -> AssetStream:
-        if asset_id in self._streams and asset_id in self._handles:
-            return self._streams[asset_id]
+        while asset_id in self._teardowns:
+            await asyncio.shield(self._teardowns[asset_id])
+        if self._closing is not None:
+            raise RuntimeError("live book manager is closing")
         st = self._streams.get(asset_id)
-        if st is None:
-            st = AssetStream(asset_id=asset_id, slug=slug, window_start=window_start)
-            self._streams[asset_id] = st
-        if self._client is None:
-            self._client = await get_shared_client()
-        spec = MarketSpec(
-            asset_ids=[asset_id],
-            custom_feature_enabled=bool(self.cfg["custom_feature_enabled"]),
-        )
-        # AsyncPublicClient.subscribe is a coroutine (returns a handle).
-        handle = await self._client.subscribe(spec)
-        # An asyncio.wait_for around an already-awaited handle would be a no-op;
-        # enforce the documented timeout at the preflight REST probe instead
-        # (see RolloverWatcher) and keep this as the single async boundary.
-        self._handles[asset_id] = handle
-        st.connected_at_ms = _now_ms()
-        if st.last_event_at_ms == 0:
-            st.last_event_at_ms = _now_ms()
-        self._start_reader(asset_id, handle)
-        self._ensure_watchdog()
+        if st is None or st._ready is None:
+            spec = MarketSpec(
+                asset_ids=[asset_id],
+                custom_feature_enabled=bool(self.cfg["custom_feature_enabled"]),
+            )
+            if st is None:
+                st = AssetStream(asset_id=asset_id, slug=slug, window_start=window_start)
+                self._streams[asset_id] = st
+            st._ready = asyncio.get_running_loop().create_future()
+            st._reader_task = asyncio.create_task(
+                self._read(st, spec, st._ready), name=f"live-reader-{asset_id[:12]}"
+            )
+            self._ensure_watchdog()
+        if slug and not st.slug:
+            st.slug = slug
+        if _valid_window_start(window_start) and not _valid_window_start(st.window_start):
+            st.window_start = window_start
+        error = await asyncio.shield(st._ready)
+        if error is not None:
+            raise error
+        if self._streams.get(asset_id) is not st:
+            raise RuntimeError("live book subscription stopped")
         return st
 
-    def _start_reader(self, asset_id: str, handle: Any) -> None:
-        async def _reader() -> None:
+    async def _read(self, st: AssetStream, spec: MarketSpec, ready: asyncio.Future[Exception | None]) -> None:
+        asset_id = st.asset_id
+        while self._streams.get(asset_id) is st:
+            handle = None
+            error = None
+            consuming = False
             try:
+                async with asyncio.timeout(float(self.cfg["subscribe_timeout_s"])) as timeout:
+                    if self._client is None:
+                        self._client = await get_shared_client()
+                    handle = await self._client.subscribe(spec)
+                if timeout.expired():
+                    raise TimeoutError
+                if self._streams.get(asset_id) is not st:
+                    return  # The SDK call may have returned despite cancellation.
+                consuming = True
+                st.connected_at_ms = _now_ms()
+                if st.last_event_at_ms == 0:
+                    st.last_event_at_ms = st.connected_at_ms
+                st.last_drop_count = 0
+                if not ready.done():
+                    ready.set_result(None)
                 async for event in handle:
+                    if self._streams.get(asset_id) is not st:
+                        return
                     self._on_event(asset_id, event, handle)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # keep generic; never leak secrets
-                st = self._streams.get(asset_id)
-                if st is not None:
-                    st.invalidate()
-                    st.reconnections += 1
-                log.warning("reader for %s ended: %s", asset_id[:12], type(exc).__name__)
-
-        task = asyncio.create_task(_reader(), name=f"live-reader-{asset_id[:12]}")
-        self._reader_tasks[asset_id] = task
+            except Exception as exc:
+                error = exc
+            finally:
+                if handle is not None:
+                    if consuming and self._streams.get(asset_id) is st:
+                        st.invalidate()
+                        st.best_bid_ask = None
+                        st.reconnections += 1
+                    st._releasing_handle = True
+                    try:
+                        await handle.close()
+                    except Exception as exc:
+                        log.debug("handle close failed %s: %s", asset_id[:12], type(exc).__name__)
+                    finally:
+                        st._releasing_handle = False
+            if not ready.done():
+                ready.set_result(error)
+                self._start_unsubscribe(asset_id)
+                return
+            if error is not None:
+                log.warning("reader for %s ended: %s", asset_id[:12], type(error).__name__)
+            if self._streams.get(asset_id) is st:
+                await asyncio.sleep(float(self.cfg["fallback_cooldown_s"]))
 
     def _on_event(self, asset_id: str, event: Any, handle: Any) -> None:
         st = self._streams.get(asset_id)
@@ -450,62 +501,87 @@ class LiveBookManager:
             st.tick_size = _dec_str(getattr(payload, "new_tick_size", None))
 
     def _ensure_watchdog(self) -> None:
-        if self._watchdog_on:
-            return
-        self._watchdog_on = True
-        self._watchdog_task = asyncio.create_task(self._watchdog(), name="live-watchdog")
+        if self._watchdog_task is None:
+            self._watchdog_task = asyncio.create_task(self._watchdog(), name="live-watchdog")
 
     async def _watchdog(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
             await asyncio.sleep(float(self.cfg["watchdog_tick_s"]))
             now = _now_ms()
             for st in list(self._streams.values()):
-                if st.is_stale(now, self.cfg):
-                    st.invalidate()
-                    if time.time() - self._last_fallback_at >= float(
-                        self.cfg["fallback_cooldown_s"]
+                if _valid_window_start(st.window_start) and now > (st.window_start + 360) * 1000:
+                    self._start_unsubscribe(st.asset_id)
+                elif self._client is not None and st.is_stale(now, self.cfg):
+                    if st.book is not None:
+                        st.invalidate()
+                    if (
+                        (st._fallback_task is None or st._fallback_task.done())
+                        and loop.time() - st._last_fallback_at >= float(self.cfg["fallback_cooldown_s"])
                     ):
-                        self._last_fallback_at = time.time()
-                        await self._rest_fallback(st)
+                        self._start_fallback(st)
+
+    def _start_fallback(self, st: AssetStream) -> asyncio.Task:
+        if st._fallback_task is None or st._fallback_task.done():
+            st._last_fallback_at = asyncio.get_running_loop().time()
+            st._fallback_task = asyncio.create_task(self._fetch_fallback(st))
+        return st._fallback_task
 
     async def _rest_fallback(self, st: AssetStream) -> None:
-        """Refresh one asset from REST when WS is stale. Sets availability live."""
-        if self._client is None:
-            return
+        if self._client is not None and self._streams.get(st.asset_id) is st:
+            await asyncio.gather(asyncio.shield(self._start_fallback(st)), return_exceptions=True)
+
+    async def _fetch_fallback(self, st: AssetStream) -> None:
+        """Fetch one bounded REST snapshot, without publishing into a detached stream."""
+        invalidated = st.invalidated
+        book_before = st.book
+        received_before = st.book_received_at_ms
         try:
-            book = await self._client.get_order_book(asset_id=st.asset_id)
-            class _B:
-                pass
-            b = _B()
-            b.bids = book.bids
-            b.asks = book.asks
-            b.hash = book.hash
-            b.min_order_size = book.min_order_size
-            b.tick_size = book.tick_size
-            b.neg_risk = book.neg_risk
-            b.last_trade_price = book.last_trade_price
-            b.timestamp = book.timestamp
-            st.apply_book(b, _now_ms(), "clob_rest_snapshot")
-            st.last_event_at_ms = _now_ms()
-            st.last_payload_ts_ms = _event_ts_ms(b) or st.last_payload_ts_ms
+            async with asyncio.timeout(float(self.cfg["fallback_timeout_s"])) as timeout:
+                book = await self._client.get_order_book(asset_id=st.asset_id)
+            if (
+                timeout.expired()
+                or self._streams.get(st.asset_id) is not st
+                or st.invalidated != invalidated
+                or st.book is not book_before
+                or st.book_received_at_ms != received_before
+            ):
+                return
+            now = _now_ms()
+            st.apply_book(book, now, "clob_rest_snapshot")
+            st.last_event_at_ms = now
+            st.last_payload_ts_ms = _event_ts_ms(book) or st.last_payload_ts_ms
         except Exception as exc:
             log.debug("REST fallback miss %s: %s", st.asset_id[:12], type(exc).__name__)
 
+    def _start_unsubscribe(self, asset_id: str) -> asyncio.Task | None:
+        st = self._streams.pop(asset_id, None)
+        if st is None:
+            return self._teardowns.get(asset_id)
+        if st._ready is not None and not st._ready.done():
+            st._ready.set_result(RuntimeError("live book subscription stopped"))
+        reader = st._reader_task
+        # The reader owns handle.close(); do not interrupt a release already in progress.
+        if reader is not None and reader is not asyncio.current_task() and not st._releasing_handle:
+            reader.cancel()
+        if st._fallback_task is not None:
+            st._fallback_task.cancel()
+
+        async def finish() -> None:
+            try:
+                tasks = [task for task in (st._reader_task, st._fallback_task) if task is not None]
+                await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                self._teardowns.pop(asset_id, None)
+
+        task = asyncio.create_task(finish(), name=f"live-unsubscribe-{asset_id[:12]}")
+        self._teardowns[asset_id] = task
+        return task
+
     async def unsubscribe(self, asset_id: str) -> bool:
-        handle = self._handles.pop(asset_id, None)
-        task = self._reader_tasks.pop(asset_id, None)
+        task = self._start_unsubscribe(asset_id)
         if task is not None:
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        if handle is not None:
-            try:
-                await handle.close()
-            except Exception:
-                pass
-        self._streams.pop(asset_id, None)
+            await asyncio.shield(task)
         return True
 
     def get_state(self, asset_id: str) -> AssetStream | None:
@@ -530,28 +606,20 @@ class LiveBookManager:
         return list(st.ring)[-limit:]
 
     async def close(self) -> None:
-        if self._watchdog_task is not None:
-            self._watchdog_task.cancel()
-            try:
-                await self._watchdog_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._watchdog_task = None
-            self._watchdog_on = False
-        for task in list(self._reader_tasks.values()):
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        for handle in list(self._handles.values()):
-            try:
-                await handle.close()
-            except Exception:
-                pass
-        self._reader_tasks.clear()
-        self._handles.clear()
-        self._streams.clear()
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close(), name="live-close")
+        await asyncio.shield(self._closing)
+
+    async def _close(self) -> None:
+        watchdog = self._watchdog_task
+        if watchdog is not None:
+            watchdog.cancel()
+        for asset_id in list(self._streams):
+            self._start_unsubscribe(asset_id)
+        tasks = list(self._teardowns.values())
+        if watchdog is not None:
+            tasks.append(watchdog)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ---- rollover -------------------------------------------------------------

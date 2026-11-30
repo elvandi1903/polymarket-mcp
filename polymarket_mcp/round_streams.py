@@ -18,6 +18,7 @@ from polymarket.streams import UserSpec
 from . import client as clientmod
 from .config import Settings
 from .live import (
+    UPDOWN_SLUG_PREFIX,
     AssetStream,
     RolloverWatcher,
     boundaries,
@@ -68,6 +69,12 @@ async def subscribe_round(slug: str = "", outcome: str = "UP", both: bool = True
         await pub.close()
     manager = get_manager()
     window_start = info["current_window_start"] if target == info["current_slug"] else 0
+    if not window_start and target.startswith(UPDOWN_SLUG_PREFIX):
+        suffix = target.removeprefix(UPDOWN_SLUG_PREFIX)
+        if suffix.isascii() and suffix.isdecimal() and len(suffix) <= 12:
+            candidate = int(suffix)
+            if candidate > 0 and candidate % 300 == 0:
+                window_start = candidate
     if manager._client is None:
         manager._client = await get_shared_client()
     books = []

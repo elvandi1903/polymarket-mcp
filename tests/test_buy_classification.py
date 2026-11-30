@@ -39,14 +39,16 @@ def _wire(monkeypatch, tmp_path, *, ask="0.60", response=None, now=START + 40):
     monkeypatch.setattr(server, "_LIVE_BUY_AT_START", True)
     monkeypatch.setattr(server, "_settings", lambda: Settings(allow_live=True))
     monkeypatch.setattr(server, "time", NS(time=lambda: now), raising=False)
-    monkeypatch.setattr(server, "_buy_readiness", AsyncMock(return_value={
-        "window_start": START, "slug": SLUG, "reasons": [],
-        "assets": {"UP": "111", "DOWN": "222"},
-        "books": {side: {"best_ask": Decimal(ask), "tick_size": Decimal("0.01")}
-                  for side in ("UP", "DOWN")},
+    books = {side: {"best_ask": Decimal(ask), "tick_size": Decimal("0.01")}
+             for side in ("UP", "DOWN")}
+    monkeypatch.setattr(server, "_buy_readiness", AsyncMock(side_effect=lambda now, _: {
+        "window_start": int(now) // 300 * 300, "slug": SLUG, "reasons": [],
+        "assets": {"UP": "111", "DOWN": "222"}, "books": books,
     }))
+    monkeypatch.setattr(server, "_buy_feed_snapshot", lambda *_: ([], books))
     submit = AsyncMock(return_value=_accepted() if response is None else response)
-    client = Mock(place_market_order=submit, close=AsyncMock())
+    client = Mock(place_market_order=submit, create_market_order=AsyncMock(return_value=object()),
+                  post_order=submit, close=AsyncMock())
     monkeypatch.setattr(server.clientmod, "build_secure_client", AsyncMock(return_value=client))
     monkeypatch.setattr(server, "_buy_ledger", lambda: BuyLedger(path))
     monkeypatch.setattr(server, "_resolution_winner", AsyncMock(return_value=None))
@@ -282,5 +284,5 @@ def test_halt_file_does_not_block_sell(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_resolve_market",
                         AsyncMock(return_value=(NS(), "111", "token_id", None)))
     assert asyncio.run(server.place_market_order(
-        "round", "UP", "SELL", shares="1", confirm=True))["status"] == "matched"
+        "round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))["status"] == "matched"
     w.submit.assert_awaited_once()

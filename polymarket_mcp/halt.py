@@ -15,23 +15,29 @@ def path() -> Path:
 
 
 def read() -> dict | None:
-    target = path()
+    """Return None only for a missing latch; otherwise fail closed."""
     try:
-        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise PermissionError("HALT file must be private")
-        raw = os.read(fd, 4096).decode("utf-8", "replace")
-    finally:
-        os.close(fd)
-    try:
+        try:
+            fd = os.open(path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_nlink != 1):
+                return {"reason": "unreadable_halt_file"}
+            raw = os.read(fd, 4096).decode("utf-8")
+        finally:
+            os.close(fd)
         payload = json.loads(raw)
-    except ValueError:
+    except (OSError, RuntimeError, ValueError):
         return {"reason": "unreadable_halt_file"}
     return payload if isinstance(payload, dict) else {"reason": "unreadable_halt_file"}
+
+
+def clear() -> None:
+    """Operator only: remove the latch itself, never follow a symlink."""
+    path().unlink(missing_ok=True)
 
 
 def write(reason: str, **detail) -> dict:

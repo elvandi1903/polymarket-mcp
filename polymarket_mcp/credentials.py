@@ -6,19 +6,16 @@ Source facts (from the SDK's own code + official docs, no assumptions):
   (``sign_api_key_auth``, chain 137, nonce) and calling
   ``create_or_derive_api_key`` which POSTs ``/auth/api-key`` and, **only on
   a 400**, falls back to GET ``/auth/derive-api-key``. Any other status
-  propagates. This module never reimplements that dance: it goes through
-  ``AsyncSecureClient.create`` itself, which owns it.
-* Validation is a real L2-signed ``GET /auth/api-keys`` probe:
-  ``_credentials_are_active`` builds an L2 HMAC transport and checks
-  ``credentials.key in keys``; a 401 returns False (invalid), any other
-  error propagates. ``fetch_api_keys`` is also directly callable on the
-  secure client.
+  propagates. This module delegates to the SDK's constructor for bootstrap
+  and to its auth action directly for rotation.
+* Validation is a real L2-signed ``GET /auth/api-keys`` probe: this module
+  checks membership via ``fetch_api_keys``; a 401 returns False (invalid),
+  any other error propagates to the caller handling the probe.
 * ``PolymarketError``/``RequestRejectedError`` carry ``status``/``code``.
   We surface endpoint status codes; we do not guess at them.
 * ``delete_api_key`` (DELETE ``/auth/api-key``) deletes the api-key id
-  **currently** used by the client, returning ``"OK"`` — it is not scoped
-  to a specific key argument. It is only safe to call after the operator
-  deliberately points the client at a non-production key.
+  **currently** used by the client, not a key passed as an argument. Revoke
+  pins the supplied credential and checks membership on that same client.
 * Builder (``create_builder_api_key`` / ``fetch_builder_api_keys`` /
   ``revoke_builder_api_key``) and Relayer (``RelayerApiKey`` headers) are
   account-level concepts that need Builder/Relayer API keys from the
@@ -36,6 +33,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -76,7 +74,7 @@ def _ensure_parent(p: Path) -> None:
 
 
 def save_credentials(creds, *, path: Path = DEFAULT_PATH) -> dict:
-    """Persist (key, secret, passphrase, signer, derived_at) atomically.
+    """Persist (key, secret, passphrase) atomically with mode 0600.
 
     Returns only non-secret metadata.
     """
@@ -86,17 +84,25 @@ def save_credentials(creds, *, path: Path = DEFAULT_PATH) -> dict:
         "secret": creds.secret,
         "passphrase": creds.passphrase,
     }
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(str(tmp), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    tmp = None
     try:
-        os.write(fd, json.dumps(payload).encode("utf-8"))
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".credentials-", delete=False) as stream:
+            tmp = Path(stream.name)
+            json.dump(payload, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        tmp = None
+        # Sync the renamed directory entry before rotation can delete the old key.
+        directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
     finally:
-        os.close(fd)
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return {
         "path": str(path),
         "mode": oct(stat.S_IMODE(path.stat().st_mode)),
@@ -180,29 +186,37 @@ async def derive_credentials(settings: Settings) -> dict:
     }
 
 
-async def _validate_via_client(settings: Settings, creds) -> bool:
-    """Real L2 validation: GET /auth/api-keys signed with the saved creds."""
+async def _client_for_credentials(settings: Settings, creds):
     from polymarket import AsyncSecureClient
 
-    clientmod.assert_proxy_wallet(settings)
-    client = None
+    if creds is None or not (creds.key and creds.secret and creds.passphrase):
+        raise CredentialError("Explicit CLOB credentials are required")
+    # In SDK 0.20.1, create() can substitute a nonce-0 key if the given key
+    # is rejected. The L2 transport itself has no auth recovery or retry.
+    return await AsyncSecureClient._create(
+        private_key=settings.private_key,
+        wallet=settings.wallet,
+        credentials=creds,
+        validate_credentials=False,
+    )
+
+
+async def _client_has_key(client, key: str) -> bool:
     try:
-        client = await AsyncSecureClient.create(
-            private_key=settings.private_key,
-            wallet=settings.wallet,
-            credentials=creds,
-            nonce=0,
-        )
-        try:
-            keys = await client.fetch_api_keys()
-        except RequestRejectedError as exc:
-            if exc.status == 401:
-                return False
-            raise
-        return creds.key in keys
+        return key in await client.fetch_api_keys()
+    except RequestRejectedError as exc:
+        if exc.status == 401:
+            return False
+        raise
+
+
+async def _validate_via_client(settings: Settings, creds) -> bool:
+    """Real L2 validation: GET /auth/api-keys signed with the supplied creds."""
+    client = await _client_for_credentials(settings, creds)
+    try:
+        return await _client_has_key(client, creds.key)
     finally:
-        if client is not None:
-            await client.close()
+        await client.close()
 
 
 async def validate_credentials(settings: Settings, creds) -> dict:
@@ -263,50 +277,43 @@ async def test_connection(settings: Settings) -> dict:
 
 async def revoke_credentials(settings: Settings, creds, *, rotate: bool = False,
                              new_nonce: int | None = None) -> dict:
-    """Revoke (delete) a credential set the SDK calls 'currently used'.
-
-    rotate=True re-derives BEFORE deleting, so the account is never left
-    without a usable key. rotate=False warns that all clob auth for this
-    signer/nonce stops immediately.
-    """
+    """Revoke exactly the supplied active key, optionally saving its replacement first."""
     pre = clientmod.assert_proxy_wallet(settings)
-    from polymarket import AsyncSecureClient
-    from polymarket.models.clob.api_key import ApiKeyCreds
+    if rotate and new_nonce is None:
+        raise CredentialError("rotate=True requires new_nonce")
 
-    derived_backup = None
-    if rotate:
-        if new_nonce is None:
-            raise CredentialError("rotate=True requires new_nonce")
-        derived_backup = ApiKeyCreds(
-            key="__placeholder__", secret="__placeholder__", passphrase="__placeholder__"
-        )  # replaced below from derive path
-    client = await AsyncSecureClient.create(
-        private_key=settings.private_key,
-        wallet=settings.wallet,
-        credentials=creds,
-        nonce=0,
-    )
+    out = {"classification": pre, "rotated": False}
+    stage = "validate"
+    client = None
     try:
+        client = await _client_for_credentials(settings, creds)
+        if not await _client_has_key(client, creds.key):
+            return {**out, "status": "revoke_failed", "failed_stage": stage, "active": False}
         if rotate:
-            # rotate-before-revoke: derive a fresh credential first.
-            derived_backup = await _derive_only(settings, nonce=new_nonce)
-        try:
-            await client.delete_api_key()
-            deleted = True
-        except Exception as exc:
-            return {"status": "revoke_failed", "classification": pre,
-                    "error": describe_error(exc), "rotated": bool(rotate)}
-        out: dict = {
-            "status": "revoked",
-            "classification": pre,
-            "deleted_current_api_key": deleted,
-            "api_key_tail": creds.key[-4:],
-        }
-        if rotate and derived_backup is not None:
-            out["rotated_to_tail"] = getattr(derived_backup, "key", "")[-4:]
-        return out
+            stage = "derive"
+            backup = await _derive_only(settings, nonce=new_nonce)
+            if not (backup.key and backup.secret and backup.passphrase):
+                raise CredentialError("Replacement CLOB credentials are incomplete")
+            if backup.key == creds.key:
+                raise CredentialError("Replacement API key matches the key to revoke")
+            stage = "save"
+            save_credentials(backup, path=DEFAULT_PATH)
+            out.update(rotated=True, rotated_to_tail=backup.key[-4:])
+        stage = "delete"
+        await client.delete_api_key()
+        return {**out, "status": "revoked", "deleted_current_api_key": True,
+                "api_key_tail": creds.key[-4:]}
+    except Exception as exc:
+        # Remote response bodies (including error codes) may echo credentials.
+        error = {"error": type(exc).__name__}
+        if isinstance(exc, CredentialError):
+            error["message"] = str(exc)
+        if isinstance(exc, RequestRejectedError):
+            error.update(status=exc.status, retry_after=exc.retry_after)
+        return {**out, "status": "revoke_failed", "failed_stage": stage, "error": error}
     finally:
-        await client.close()
+        if client is not None:
+            await client.close()
 
 
 async def _derive_only(settings: Settings, nonce: int):

@@ -7,9 +7,9 @@ Proxy Wallet** (Magic / email) account and for connecting to **Hermes Agent**
 (or any MCP client) over **stdio**.
 
 > **Read first:** keep the agent in **DRY-RUN** (`POLY_ALLOW_LIVE=0`).
-> Live BUY is blocked by the server. The existing SELL path still requires
-> both live switches and the Proxy-Wallet preflight; the switches are not
-> a substitute for operator approval.
+> Legacy order tools block live BUY. The separate autonomous BTC 5m BUY
+> tool is opt-in and runs guard-only with `POLY_ALLOW_LIVE=0`. Live SELL
+> requires both `POLY_ALLOW_LIVE=1` and `confirm=true`, plus Proxy-Wallet preflight.
 
 ---
 
@@ -103,6 +103,9 @@ cp .env.example .env   # then fill on YOUR machine; never commit it
 | `POLY_API_KEY/SECRET/PASSPHRASE` | Optional existing CLOB creds; omit to derive |
 | `POLY_BUILDER_CODE` | Optional attribution code |
 | `POLY_ALLOW_LIVE` | `1` arms live mode; keep `0` for DRY-RUN |
+| `POLY_ENABLE_CREDENTIAL_ADMIN` | Startup opt-in (`1`) for save/revoke tools outside autonomous mode; both require `confirm=true` |
+| `POLY_PTB_FILE` | PTB JSONL path; defaults to `~/.config/polymarket-mcp/ptb.jsonl` |
+| `POLY_PTB_MAX_OFFSET_S` | PTB opening tolerance in whole seconds (`0` by default, maximum `30`); invalid values disable capture |
 | `POLY_MAX_NOTIONAL` | Per-order USD cap (0 = unset) — set this |
 | `POLY_AUTONOMOUS_LIVE_BUY` | `1` registers `place_btc5m_buy` at process start; `0` (default) means the tool does not exist |
 | `POLY_BUY_USD` | Fixed FAK BUY notional, default `1.00`; must be a whole number of cents in `[1.00, 5.00]` |
@@ -166,9 +169,10 @@ Listing a privileged tool here does not make it available.
 
 Keep `POLY_ALLOW_LIVE=0` (the default) for agent use. The order tools
 otherwise require both `POLY_ALLOW_LIVE=1` and `confirm=true` to submit.
-Even with both set, the server rejects live BUYs, including batches that
-contain a BUY, before signing or submitting any order. No configuration
-switch overrides this BUY block.
+Even with both set, the legacy `place_market_order`/`place_batch_order`
+paths reject live BUY before signing or submitting. The separate,
+opt-in BTC 5m tool is described below. Single and batch SELL require
+at most **5 shares per order** and `0 < min_price < 1`, including dry-run.
 
 Use `preview_buy_depth(market, outcome)` to estimate a BUY from the public
 order book. It consumes the cheapest eligible asks first, up to **5 shares**
@@ -199,8 +203,8 @@ is midnight UTC. A reservation requires a positive daily cap and atomically
 claims the round. SDK-typed `unmatched` and `not_enough_balance` release the
 reservation, not the claim. A match keeps the reservation charged; unknown or
 interrupted outcomes also stay charged. SDK 0.20.1 does not expose `INVALID`
-as a typed rejection, so ambiguous errors are not treated as no-fill. The BUY
-execution path is disabled; these tools do not create live reservations.
+as a typed rejection, so ambiguous errors are not treated as no-fill. The
+BTC 5m dry-run does not create reservations.
 
 ## BUY readiness diagnostics
 
@@ -228,26 +232,27 @@ from `.env`: `POLY_MAX_NOTIONAL`, `POLY_MAX_DAILY_NOTIONAL`,
 variable. `POLY_BUY_USD × (1 + POLY_FEE_BUFFER)` must fit inside
 `POLY_MAX_NOTIONAL`.
 
-Checks run in this order, all before the round claim is reserved, using one
-time snapshot:
+The guard checks the startup flags, HALT, configuration, current entry
+window and `max_price`; then it checks unreconciled claims, settlement/loss,
+and market/account/PTB/book readiness. The chosen ask must be fresh, at least
+`0.20` and no more than `max_price`. The requested limit must be on tick, no
+more than the effective hard cap of `0.72`, and within
+`POLY_MAX_SLIPPAGE_TICKS` of the ask. If `POLY_BUY_USD > best_ask × 5`, the
+result is `share_cap_exceeded`.
 
-1. Live gate: `POLY_ALLOW_LIVE=1`, `POLY_AUTONOMOUS_LIVE_BUY=1`, no `HALT` file.
-2. Required variables valid.
-3. Notional amount and fee-buffer budget inside the caps.
-4. Entry window `POLY_ENTRY_MIN_S … POLY_ENTRY_MAX_S` of the current round.
-5. Shared readiness: PTB captured, fresh TWAP data point, both books fresh,
-   market explicitly accepting orders, account explicitly not closed-only.
-6. `max_price` on the tick grid and at or below the effective cap
-   (`min(0.72, POLY_MAX_BUY_PRICE)`).
-7. Live book for the chosen outcome: ask at or above `0.20`, at or below
-   `max_price`, and `max_price` within `POLY_MAX_SLIPPAGE_TICKS` of the ask.
-8. No unreconciled claim among the last 12 rounds.
-9. Daily-loss and consecutive-loss limits; breaching either writes `HALT`.
+With `POLY_ALLOW_LIVE=0`, the same preflight and reservation eligibility checks
+run. A passing attempt returns `status: dry_run`, `code: live_disabled`. It
+does not reserve, build an execution client, sign, post, or write HALT.
 
-The claim is then reserved atomically, the order is submitted once, and the
-result is recorded. `HALT` blocks new BUYs only — never SELL, cancel or reads.
-A passing readiness check always reports `live_buy_allowed: false`; readiness
-is a diagnostic, not an authorisation.
+In live mode, the ledger reserves the round with a fresh clock before the SDK
+builds and signs. The guard rechecks round, entry window, HALT, PTB, latest
+books, pricing, and share cap synchronously just before calling `post_order`.
+Resolution lookup, readiness, client construction, and signing are each
+bounded to eight seconds. A failure before posting releases the claim; once
+posting begins an ambiguous result remains charged and requires reconciliation.
+The split SDK `create_market_order` / `post_order` path does **not** run the
+SDK's automatic allowance approval or recovery. Set up approvals explicitly
+before opting into live BUY. HALT blocks new BUYs only, not SELL, cancel, or reads.
 
 ### Decisions backed by SDK evidence
 
@@ -279,19 +284,30 @@ confirmed against a live response yet.
 ```bash
 python -m polymarket_mcp.ledger_admin show
 python -m polymarket_mcp.ledger_admin resolve <round> matched|no_fill
+python -m polymarket_mcp.ledger_admin settle <round> UP|DOWN
+python -m polymarket_mcp.ledger_admin halt "operator reason"
+python -m polymarket_mcp.ledger_admin unhalt
 ```
 
 `ledger_admin` is a human CLI, not an MCP tool. `resolve … no_fill` releases
-the reservation; `matched` keeps it charged. A `pending`/`unknown` claim blocks
-new BUYs only while its round is inside the last 12 rounds
-(`round >= current_round − 3600 s`); older unknowns still appear in
-`guard_status.ledger.unknown_rounds` but no longer block.
+budget while preserving the claim; `matched` keeps it charged. `settle` records
+an operator-verified winner for a completed ledger round that never resolves;
+it does not change whether the order filled. Any object at the `HALT` path
+blocks BUY, even if it cannot be read as a private JSON file. Inspect the reason
+and reconcile before unhalting.
 
-Daily loss charges the recorded spend (`making`) when present, otherwise the
-full notional; a win is never credited. An unresolved claim whose round has
-resolved is charged as a full loss until reconciled. Resolution lookups are
-cached per process — a resolved winner permanently, a pending round for 60
-seconds — so repeated BUY attempts in one round do not re-hit the network.
+A recent `pending`/`unknown` claim blocks directly (`round >= current_round −
+3600 s`); older claims still count as possible losses if consequential.
+Daily loss is scoped to UTC; the trailing streak is chronological and can cross
+midnight. A zero/missing `making` falls back to the notional. Wins do not offset
+losses; no-fill attempts do not reset a streak. Confirmed limit breaches latch
+HALT in live mode. An unresolved worst case that would breach a limit returns
+`resolution_pending` without latching; insufficient confirmed headroom for the
+next `POLY_BUY_USD` returns `loss_headroom`. A streak HALT marks its triggering
+loss so that streak alone does not immediately latch again after unhalt.
+Resolved winners are persisted in the live ledger (automatic migration); only
+relevant uncached rounds are looked up, at most four in parallel, with a
+60-second in-process pending cache.
 
 The audit log records the machine-readable SDK outcome code and status, plus a
 trade-id count, but **not** the venue's free-text error message: that text is
@@ -408,7 +424,12 @@ seconds to boundary and prefetched slugs; `stop_round_watch()` stops the
 watcher. At subscription and at every prefetch the next round is **REST-bootstrapped first**
 (`get_order_book` → `clob_rest_snapshot`) and only then attached to the WS reader, so the
 book is already fresh (`availability=live`) before the first stream event; the watchdog
-also refreshes stale assets from REST. The live feed itself remains `clob_ws`.
+also refreshes stale assets from REST with a per-asset cooldown and timeout.
+A stopped reader invalidates its book, releases its handle and reconnects;
+round assets are unsubscribed once more than 360 seconds past their start.
+WS price deltas are not applied to a REST-only snapshot. The live feed itself
+remains `clob_ws`. The independent exchange tape re-anchors a persistent price
+jump after three consistent outliers or a sufficiently long gap.
 Read-only — no order is placed.
 
 **Authenticated user stream (official `user` topic)**
@@ -419,12 +440,23 @@ Read-only — no order is placed.
 configured CLOB credentials; subscribing never places or cancels orders.
 Stream errors are surfaced in `user_stream_status().error`.
 
-**Price-to-Beat feed authentication**
-`start_ptb_feed`, `stop_ptb_feed`, and `ptb_status` manage the authenticated
-PolyBolt TWAP feed. `auth_failed`, `auth_invalid`, and `auth_required` are
-terminal for the current feed instance: it stops instead of entering reconnect
-backoff. `ptb_status` exposes `auth_failed` and `last_error`; after correcting
-credentials, call `stop_ptb_feed` before starting a fresh feed instance.
+**Price-to-Beat feed**
+`start_ptb_feed` is idempotent; `stop_ptb_feed` cancels the reader and stall
+watchdog. Silent disconnects back off; a valid data point resets backoff.
+Authentication failures and WebSocket close codes `4001`/`4008` stop the feed.
+After correcting credentials or the subscription, call `stop_ptb_feed`
+before restarting. `ptb_status(limit=10)` reports totals, `auth_failed`,
+`last_error`, and up to 50 recent records (`limit=0` omits the records).
+
+Opening PTB accepts only timezone-aware, whole-second TWAP points with an
+offset of `0..POLY_PTB_MAX_OFFSET_S` from the five-minute boundary (default
+`0`, max `30`). A message's points are processed chronologically; legacy
+openings outside tolerance load as `UNAVAILABLE`. A round's close is set once
+and only from the exact next boundary, never from an in-round tick. `get_ptb`
+returns null outcome unless both the eligible opening and exact close exist.
+Use `get_btc5m_resolution(window_start)` for official resolution; PTB is feed
+evidence, not a substitute for settlement. `POLY_PTB_FILE` lets you write into
+an isolated location without changing permissions on an existing directory.
 
 ## Credentials (CLOB L2, automatic lifecycle)
 
@@ -442,15 +474,19 @@ read from the SDK's own code:
   atomic temp-file + rename. `ApiKeyCreds` has `repr=False` on every field,
   so logging it is safe by construction; this module additionally never
   returns `key`/`secret`/`passphrase` in any dict.
-- **Revoke**: `delete_api_key` (DELETE `/auth/api-key`) with optional
-  rotate-before-revoke (derive a fresh credential first, e.g. with a
-  different nonce) so the account is never left keyless.
+- **Revoke**: validate that the supplied key is active on the same client before
+  `DELETE /auth/api-key`; never substitute a key derived with nonce 0. Rotation
+  with `new_nonce` persists a distinct replacement to `POLY_CRED_FILE` before
+  deleting the original. Same-key rotation or a failed save cancels deletion.
+  If credentials are set through `POLY_API_*`, update that configuration after
+  rotation; environment credentials take priority over the file for this tool.
 - **Builder/Relayer**: exposed as scaffold only — they need Builder/Relayer
   API keys from polymarket.com and this deployment does not mint or store them.
 
 Tools: `derive_api_credentials`, `validate_api_credentials`,
-`test_connection`, `list_saved_credentials`, `save_api_credentials`,
-`revoke_api_credentials`.
+`test_connection`, `list_saved_credentials`. The non-autonomous server
+registers `save_api_credentials` and `revoke_api_credentials` only with
+`POLY_ENABLE_CREDENTIAL_ADMIN=1` at startup; both require `confirm=true`.
 
 ## Market orders only
 

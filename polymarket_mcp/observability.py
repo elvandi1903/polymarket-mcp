@@ -197,9 +197,13 @@ async def submit(method, *args, on_sdk_call=None, **kwargs):
         if call.authorized:
             decision("audit_unavailable")
         raise AuditUnavailable("Guard audit unavailable; live operation refused")
+    try:
+        if on_sdk_call is not None:
+            on_sdk_call()
+    except Exception:
+        call.record("order", "not_submitted")
+        raise
     call.submit_started = True
-    if on_sdk_call is not None:
-        on_sdk_call()
     try:
         response = await method(*args, **kwargs)
     except (Exception, asyncio.CancelledError):

@@ -25,7 +25,10 @@ _COLUMNS = {
     "taking": "TEXT NOT NULL DEFAULT ''",
     "price": "TEXT NOT NULL DEFAULT ''",
     "trade_ids": "INTEGER NOT NULL DEFAULT 0",
+    "winner": "TEXT CHECK(winner IN ('UP', 'DOWN'))",
+    "streak_marked": "INTEGER NOT NULL DEFAULT 0",
 }
+_SIDES = frozenset({"UP", "DOWN"})
 
 # Rejection codes that are defined as "this order matched nothing".
 # `unknown` is deliberately excluded: it must not be reclassified from text.
@@ -83,27 +86,50 @@ class BuyLedger:
     def reserve(self, window_start: int, amount: Decimal, daily_cap: Decimal, *,
                 now: int, slug: str = "", outcome: str = "", max_price: str = "",
                 notional: str = "") -> None:
+        self._validate_reservation(window_start, amount, daily_cap, now=now)
+        with closing(self._connect(create=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._check_budget(db, window_start, amount, daily_cap, day_of(now))
+            db.execute(
+                "INSERT INTO claims (round, day, amount, status, slug, outcome, max_price, "
+                "notional, submitted, created_at) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, 0, ?)",
+                (window_start, day_of(now), str(amount), slug, outcome, max_price, notional, float(now)),
+            )
+
+    def check_reservation(self, window_start: int, amount: Decimal, daily_cap: Decimal, *,
+                          now: int) -> None:
+        """Check a snapshot of round availability and budget without claiming."""
+        self._validate_reservation(window_start, amount, daily_cap, now=now)
+        try:
+            self._check_file()
+        except FileNotFoundError:
+            self._check_budget(None, window_start, amount, daily_cap, day_of(now))
+            return
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)) as db, db:
+            db.execute("BEGIN")
+            claims = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claims'")
+            self._check_budget(db if claims.fetchone() else None, window_start, amount, daily_cap, day_of(now))
+
+    @staticmethod
+    def _validate_reservation(window_start: int, amount: Decimal, daily_cap: Decimal, *, now: int) -> None:
         if not daily_cap.is_finite() or daily_cap <= 0:
             raise safety.ValidationError("POLY_MAX_DAILY_NOTIONAL must be positive")
         if not amount.is_finite() or not 0 < amount <= safety.MAX_BUY_SPEND:
             raise safety.ValidationError("BUY reservation must be positive and at most USD 5")
         if window_start <= 0 or window_start != now // 300 * 300:
             raise safety.ValidationError("BUY reservation requires the current round")
-        with closing(self._connect(create=True)) as db, db:
-            db.execute("BEGIN IMMEDIATE")
+
+    @staticmethod
+    def _check_budget(db: sqlite3.Connection | None, window_start: int, amount: Decimal,
+                      daily_cap: Decimal, day: int) -> None:
+        used = Fraction(0)
+        if db is not None:
             if db.execute("SELECT 1 FROM claims WHERE round = ?", (window_start,)).fetchone():
                 raise safety.ValidationError("BUY round already claimed")
-            day = now // 86_400
-            active = db.execute("SELECT amount FROM claims WHERE day = ? AND status != 'no_fill'",
-                                (day,))
+            active = db.execute("SELECT amount FROM claims WHERE day = ? AND status != 'no_fill'", (day,))
             used = sum(Fraction(value) for (value,) in active)
-            if used + Fraction(amount) > Fraction(daily_cap):
-                raise safety.ValidationError("BUY daily budget exceeded")
-            db.execute(
-                "INSERT INTO claims (round, day, amount, status, slug, outcome, max_price, "
-                "notional, submitted, created_at) VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, 0, ?)",
-                (window_start, day, str(amount), slug, outcome, max_price, notional, float(now)),
-            )
+        if used + Fraction(amount) > Fraction(daily_cap):
+            raise safety.ValidationError("BUY daily budget exceeded")
 
     def mark_submitted(self, window_start: int) -> None:
         with closing(self._connect()) as db, db:
@@ -113,11 +139,15 @@ class BuyLedger:
             if cursor.rowcount != 1:
                 raise safety.ValidationError("BUY claim missing or already finalized")
 
-    def abort(self, window_start: int) -> None:
-        """Release a claim only if nothing could have reached the venue."""
+    def abort(self, window_start: int, *, before_post: bool = False) -> None:
+        """Release a pending claim before the venue call could have started.
+
+        Only the caller that owns this reservation may set ``before_post`` to
+        override its submitted marker, after verifying it never started posting.
+        """
         with closing(self._connect()) as db, db:
-            db.execute("DELETE FROM claims WHERE round = ? AND status = 'pending' AND submitted = 0",
-                       (window_start,))
+            db.execute("DELETE FROM claims WHERE round = ? AND status = 'pending' "
+                       "AND (submitted = 0 OR ?)", (window_start, before_post))
 
     def finish(self, window_start: int, response: AcceptedOrder | RejectedOrder | None) -> None:
         """Record the venue's answer without inventing fill information.
@@ -163,7 +193,38 @@ class BuyLedger:
             if cursor.rowcount != 1:
                 raise safety.ValidationError("BUY claim missing or already finalized")
 
+    def cache_winner(self, window_start: int, winner: str) -> str:
+        """Persist the winner for an existing claim; the first write wins."""
+        winner = winner.upper()
+        if winner not in _SIDES:
+            raise safety.ValidationError("winner must be UP or DOWN")
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE claims SET winner = ? WHERE round = ? AND winner IS NULL",
+                       (winner, window_start))
+            row = db.execute("SELECT winner FROM claims WHERE round = ?", (window_start,)).fetchone()
+            if row is None:
+                raise safety.ValidationError("BUY claim missing")
+            return row[0]
+
+    def mark_streak(self, window_start: int) -> None:
+        """Reset the reported streak at a previously recorded, confirmed loss."""
+        with closing(self._connect()) as db, db:
+            cursor = db.execute(
+                "UPDATE claims SET streak_marked = 1 WHERE round = ? AND status = 'matched' "
+                "AND outcome IN ('UP', 'DOWN') AND winner != outcome", (window_start,))
+            if cursor.rowcount != 1:
+                raise safety.ValidationError("streak marker requires a known BUY loss")
+
     # -- reads ------------------------------------------------------------
+    def cached_winner(self, window_start: int) -> str | None:
+        try:
+            db = self._connect()
+        except FileNotFoundError:
+            return None
+        with closing(db):
+            row = db.execute("SELECT winner FROM claims WHERE round = ?", (window_start,)).fetchone()
+        return None if row is None else row[0]
+
     def claim(self, window_start: int) -> str | None:
         try:
             self._check_file()
@@ -231,42 +292,59 @@ def day_of(now: float) -> int:
 
 
 def loss_report(rows: list[dict], resolutions: dict[int, str | None], *,
-                max_daily_loss: Decimal, max_consecutive_losses: int) -> dict:
-    """Conservative PnL: a loss is charged, a win is never credited.
+                max_daily_loss: Decimal, max_consecutive_losses: int, day: int | None = None) -> dict:
+    """Track daily exposure and the trailing loss streak in chronological order.
 
-    ``resolutions`` maps window_start -> winning side ("UP"/"DOWN"/None).
-    Rows without a known result are skipped, not guessed. The charge uses the
-    recorded spend (``making``) when present, otherwise the full notional.
+    A cached winner takes precedence over a fresh resolution. Pending or
+    unknown orders, and matches without a known winner or bought side, are
+    possible losses only. Uncertainty breaks the confirmed streak but extends
+    the worst-case streak. A known win or marked loss resets both streaks;
+    a marker never removes daily loss, and no-fill rows are ignored.
+    ``day=None`` keeps the legacy behavior of tallying every supplied day.
     """
-    losses = Decimal(0)
-    streak = 0
-    counted = 0
-    for row in sorted(rows, key=lambda r: r["round"], reverse=True):
-        winner = resolutions.get(row["round"])
+    losses = confirmed_losses = Decimal(0)
+    streak = confirmed_streak = counted = 0
+    last_loss_round = None
+    for row in sorted(rows, key=lambda r: r["round"]):
+        start = row["round"]
         status = row["status"]
-        if status not in ("matched", "no_fill", "unknown"):
+        if status not in ("matched", "pending", "unknown"):
             continue
-        if winner is None:
+        winner = (row.get("winner") or resolutions.get(start) or "").upper()
+        outcome = (row.get("outcome") or "").upper()
+        counted += winner in _SIDES
+        known_match = status == "matched" and winner in _SIDES and outcome in _SIDES
+        if known_match and outcome == winner:
+            streak = confirmed_streak = 0
+            last_loss_round = None
             continue
-        counted += 1
-        if status == "no_fill":
-            streak = 0
+        making = Decimal(row.get("making") or "0") if status == "matched" else Decimal(0)
+        amount = making if making > 0 else Decimal(row.get("notional") or row["amount"])
+        if day is None or row.get("day", day_of(start)) == day:
+            losses += amount
+            if known_match:
+                confirmed_losses += amount
+        if row.get("streak_marked"):
+            streak = confirmed_streak = 0
+            last_loss_round = None
             continue
-        if status == "matched" and row.get("outcome", "").upper() == winner.upper():
-            streak = 0
-            continue
-        # A loss, or an unresolved claim whose round resolved: charge it fully.
-        amount = Decimal(str(row.get("making") or row.get("notional") or row["amount"]))
-        losses += amount
         streak += 1
+        if known_match:
+            confirmed_streak += 1
+            last_loss_round = start
+        else:
+            confirmed_streak = 0
     reasons = []
     if losses > max_daily_loss:
         reasons.append("daily_loss_limit")
     if streak >= max_consecutive_losses:
         reasons.append("consecutive_loss_limit")
     return {
-        "resolved_claims": counted, "daily_loss_usd": str(losses), "estimate": True,
-        "consecutive_losses": streak, "reasons": reasons,
+        "resolved_claims": counted, "estimate": True, "reasons": reasons,
+        "daily_loss_usd": str(losses), "consecutive_losses": streak,
+        "worst_case_daily_loss_usd": str(losses), "worst_case_consecutive_losses": streak,
+        "confirmed_daily_loss_usd": str(confirmed_losses),
+        "confirmed_consecutive_losses": confirmed_streak, "last_loss_round": last_loss_round,
     }
 
 

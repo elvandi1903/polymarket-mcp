@@ -106,6 +106,23 @@ def test_subscribe_round_starts_rollover_and_status():
     asyncio.new_event_loop().run_until_complete(go())
 
 
+def test_explicit_round_subscription_keeps_boundary_for_watchdog(monkeypatch):
+    manager = FakeManager()
+    monkeypatch.setattr(round_streams, "get_manager", lambda: manager)
+    monkeypatch.setattr(round_streams.clientmod, "build_public_client", FakePublic)
+    monkeypatch.setattr("polymarket_mcp.server._resolve_asset_id", lambda *_: ("111", "fake"))
+    start = 1_794_029_100
+
+    async def go():
+        try:
+            await round_streams.subscribe_round(f"btc-updown-5m-{start}", both=False)
+            assert manager.subscribed[0][2] == start
+        finally:
+            await round_streams.stop_round_watch()
+
+    asyncio.run(go())
+
+
 def test_rollover_prefetches_next_round_with_rest_before_ws():
     from polymarket_mcp.live import RolloverWatcher
 

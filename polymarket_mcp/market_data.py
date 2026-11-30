@@ -14,10 +14,8 @@ Architecture (as requested):
 
 Facts (from the live APIs, verified by experiments, never invented):
 - Binance spot WebSocket (public, no auth), configured ``<symbol>@trade``
-  stream: ``{e:"trade", s:"...", T: 1794..., p:"...",
-  q:"...", c:"...", U:..., u:...}`` — ``T`` is event time (ms), ``u`` is final
-  update id in the event. `exec`/`depthUpdate` channels have their own semantics;
-  for live price validation we use ``@trade`` (1 trade per update).
+  stream: ``T`` is trade time (ms), ``t`` is the trade id. The parser also
+  accepts ``u`` as a sequence fallback for existing payloads.
 - Coinbase Exchange WebSocket (public, no auth). Channel ``ticker``: message arrives as
   ``{type:"ticker", channel:"ticker", sequence_num: int, timestamp: "2026-..."
   (RFC3339 microsecond), product_id:"BTC-USD", price:"...", last_size:"..."}``.
@@ -28,10 +26,12 @@ Validation contract (per message):
 * ``timestamp_ms``: epoch milliseconds of the event (Coinbase RFC3339 converted).
 * ``age_ms``: ``now_ms - event_timestamp_ms`` at processing.
 * ``staleness``: ``age_ms > 5000`` is flagged STALE.
-* ``feed_gap``: if ``now - previous_event_time > 2000ms``, gap flagged; also
-  ``sequence_num`` regression (Coinbase) counts as gap.
-* ``outlier``: if ``abs(price - prev_price) / prev_price > 1%`` for the first
-  update after a gap, OR ``price <= 0``, flagged.
+* ``feed_gap``: event-time gap > 2000 ms, timestamp regression, or a
+  duplicate/regressing sequence.
+* ``outlier``: price is non-finite, non-positive, or moves > 1% from the last
+  trusted price. A fresh, valid, ordered tick re-anchors after three outliers
+  within 1% of the first in the run, or 5000 ms since the last trusted tick.
+  Recovery time uses a monotonic clock; rejected ticks cannot advance state.
 
 All state is kept in memory; MCP tools expose read-only snapshots only.
 """
@@ -57,6 +57,8 @@ COINBASE_WS = "wss://ws-feed.exchange.coinbase.com"
 STALE_MS = 5000
 GAP_MS = 2000
 OUTLIER_PCT = Decimal("0.01")  # 1%
+REANCHOR_POINTS = 3
+REANCHOR_MS = 5000
 
 
 def _now_ms() -> int:
@@ -122,46 +124,78 @@ class FeedState:
         self.gaps: int = 0
         self.outliers: int = 0
         self.stale_events: int = 0
+        self._anchor_at_ms = 0
+        self._candidate_price: Decimal | None = None
+        self._candidate_count = 0
+
+    def _clear_outlier_run(self) -> None:
+        self._candidate_price = None
+        self._candidate_count = 0
 
     def ingest(self, point: SpotPoint) -> SpotPoint:
         now = _now_ms()
         point.received_ms = now
+        event_delta = point.timestamp_ms - self.last_event_ms
         point.age_ms = max(0, now - point.timestamp_ms) if point.timestamp_ms else 10**15
         point.is_stale = point.age_ms > STALE_MS
         if point.is_stale:
             self.stale_events += 1
-        # gap: inter-arrival gap larger than GAP_MS
-        if self.last_event_ms and point.timestamp_ms - self.last_event_ms > GAP_MS:
-            point.is_gap = True
-            self.gaps += 1
-        # sequence regression (Coinbase ticker sequence_num)
-        if (
+
+        seq_out_of_order = (
             point.sequence is not None
             and self.last_sequence is not None
-            and point.sequence < self.last_sequence
-        ):
-            point.is_gap = True
+            and point.sequence <= self.last_sequence
+        )
+        out_of_order = seq_out_of_order or (self.last_event_ms != 0 and event_delta < 0)
+        point.is_gap = out_of_order or (self.last_event_ms != 0 and event_delta > GAP_MS)
+        if point.is_gap:
             self.gaps += 1
-            point.note = f"seq regression {self.last_sequence}->{point.sequence}"
-        # outlier: >1% move vs previous good price, or non-positive
-        if point.price <= 0:
+        if seq_out_of_order:
+            point.note = f"sequence not increasing {self.last_sequence}->{point.sequence}"
+        elif out_of_order:
+            point.note = "timestamp regression"
+
+        if not point.price.is_finite() or point.price <= 0:
             point.is_outlier = True
-            point.note = "non-positive price"
-        elif self.last_price is not None and self.last_price > 0:
-            move = abs(point.price - self.last_price) / self.last_price
-            if move > OUTLIER_PCT:
-                point.is_outlier = True
-                point.note = f"move {float(move)*100:.4f}% vs prev {self.last_price}"
+            point.note = "non-finite or non-positive price"
+        elif not 0 < point.timestamp_ms <= now + STALE_MS:
+            point.is_outlier = True
+            point.note = "invalid timestamp"
+        elif not point.is_stale and not out_of_order:
+            self._update_anchor(point)
+            self.last_event_ms = point.timestamp_ms
+            if point.sequence is not None:
+                self.last_sequence = point.sequence
+
         if point.is_outlier and not point.is_gap:
-            # don't count gap-induced jump twice; count only real outliers
             self.outliers += 1
-        if not point.is_outlier and not point.is_stale:
-            self.last_price = point.price
-        if point.sequence is not None:
-            self.last_sequence = point.sequence
-        self.last_event_ms = point.timestamp_ms
         self.points.append(point)
         return point
+
+    def _update_anchor(self, point: SpotPoint) -> None:
+        now = time.monotonic_ns() // 1_000_000
+        if self.last_price is not None:
+            move = abs(point.price - self.last_price) / self.last_price
+            if move > OUTLIER_PCT:
+                if (
+                    self._candidate_price is None
+                    or abs(point.price - self._candidate_price) / self._candidate_price > OUTLIER_PCT
+                ):
+                    self._candidate_price = point.price
+                    self._candidate_count = 0
+                self._candidate_count += 1
+                if now - self._anchor_at_ms >= REANCHOR_MS:
+                    point.note = "re-anchored after timeout"
+                elif self._candidate_count >= REANCHOR_POINTS:
+                    point.note = "re-anchored after consistent outliers"
+                else:
+                    point.is_outlier = True
+                    point.note = f"move {float(move)*100:.4f}% vs prev {self.last_price}"
+                    return
+
+        self.last_price = point.price
+        self._anchor_at_ms = now
+        self._clear_outlier_run()
 
     def snapshot(self) -> dict:
         now = _now_ms()
@@ -223,22 +257,23 @@ class LiveMarketDataEngine:
             d = json.loads(raw)
         except json.JSONDecodeError:
             return None
-        if d.get("e") != "trade":
+        if not isinstance(d, dict) or d.get("e") != "trade":
             return None
         try:
             size = Decimal(str(d["q"])) if d.get("q") is not None else None
             maker = d.get("m")
             taker_side = ("sell" if maker else "buy") if isinstance(maker, bool) else None
+            seq = d.get("t", d.get("u"))
             return SpotPoint(
                 source="binance",
                 symbol=(symbol or str(d["s"])).upper(),
                 price=Decimal(str(d["p"])),
                 timestamp_ms=int(d["T"]),
-                sequence=int(d.get("u") or 0) or None,
+                sequence=int(seq) if seq is not None else None,
                 size=size,
                 taker_side=taker_side,
             )
-        except (KeyError, decimal.InvalidOperation, ValueError):
+        except (KeyError, decimal.InvalidOperation, OverflowError, TypeError, ValueError):
             return None
 
     @staticmethod
@@ -247,22 +282,19 @@ class LiveMarketDataEngine:
             d = json.loads(raw)
         except json.JSONDecodeError:
             return None
+        if not isinstance(d, dict) or d.get("type") != "ticker":
+            return None
         product = str(d.get("product_id") or "").upper()
-        if d.get("type") != "ticker" or (symbol is not None and product != symbol.upper()):
+        if symbol is not None and product != symbol.upper():
             return None
         # Legacy ticker uses "time" + "sequence" + "trade_id"; advanced uses
         # "timestamp" + "sequence_num". Both are accepted (verified keys).
         ts_raw = d.get("timestamp") or d.get("time")
-        if ts_raw is None:
-            return None
-        if isinstance(ts_raw, (int, float)):
-            ts = int(ts_raw)
-        else:
-            ts = _parse_iso(str(ts_raw))
-            if ts is None:
-                return None
         seq = d.get("sequence") if d.get("sequence") is not None else d.get("sequence_num")
         try:
+            ts = int(ts_raw) if isinstance(ts_raw, (int, float)) else _parse_iso(str(ts_raw))
+            if ts is None:
+                return None
             size = Decimal(str(d["last_size"])) if d.get("last_size") is not None else None
             side = str(d.get("side") or "").strip().lower() or None
             return SpotPoint(
@@ -274,7 +306,7 @@ class LiveMarketDataEngine:
                 size=size,
                 taker_side=side if side in ("buy", "sell") else None,
             )
-        except (KeyError, decimal.InvalidOperation, ValueError):
+        except (KeyError, decimal.InvalidOperation, OverflowError, TypeError, ValueError):
             return None
 
     async def _loop_binance(self) -> None:
@@ -296,12 +328,14 @@ class LiveMarketDataEngine:
                                         self.binance.dropped_parse += 1
                                         continue
                                     self.binance.ingest(pt)
-                                elif msg.type == WSMsgType.CLOSED:
-                                    raise ConnectionError("binance closed")
                                 elif msg.type == WSMsgType.ERROR:
                                     raise ConnectionError(str(msg.data))
+                            raise ConnectionError("binance closed")
                     except WSHandshakeError as hs:
                         raise ConnectionError(str(hs))
+                    finally:
+                        self._ws.pop("binance", None)
+                        self.binance._clear_outlier_run()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -333,12 +367,14 @@ class LiveMarketDataEngine:
                                         self.coinbase.dropped_parse += 1
                                         continue
                                     self.coinbase.ingest(pt)
-                                elif msg.type == WSMsgType.CLOSED:
-                                    raise ConnectionError("coinbase closed")
                                 elif msg.type == WSMsgType.ERROR:
                                     raise ConnectionError(str(msg.data))
+                            raise ConnectionError("coinbase closed")
                     except WSHandshakeError as hs:
                         raise ConnectionError(str(hs))
+                    finally:
+                        self._ws.pop("coinbase", None)
+                        self.coinbase._clear_outlier_run()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -350,7 +386,7 @@ class LiveMarketDataEngine:
     def _backoff(attempt: int) -> float:
         import random
 
-        return random.uniform(0, min(30.0, 1.0 * (2 ** attempt)))
+        return random.uniform(0, min(30.0, 2 ** min(attempt, 5)))
 
     def start(self) -> None:
         if self._running:

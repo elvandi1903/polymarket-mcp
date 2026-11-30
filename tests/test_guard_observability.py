@@ -56,7 +56,7 @@ def test_audit_failure_does_not_change_dry_run_but_blocks_live(state, monkeypatc
     assert result["status"] == "DRY_RUN"
     monkeypatch.setattr(server, "_settings", lambda: Settings(allow_live=True))
     with pytest.raises(safety.ValidationError, match="audit unavailable"):
-        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", confirm=True))
+        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))
     server.clientmod.build_secure_client.assert_not_awaited()
     status = asyncio.run(server.guard_status())
     assert status["audit"]["failures"] >= 2
@@ -87,7 +87,7 @@ def test_audit_failure_after_client_creation_blocks_submit(state, monkeypatch):
 
     monkeypatch.setattr(server.clientmod, "build_secure_client", build)
     with pytest.raises(safety.ValidationError, match="audit unavailable"):
-        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", confirm=True))
+        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))
 
     client.place_market_order.assert_not_awaited()
     client.close.assert_awaited_once()
@@ -114,9 +114,9 @@ def test_sdk_rejection_is_logged_without_raw_response(state, monkeypatch, batch)
     monkeypatch.setattr(server.clientmod, "build_secure_client", AsyncMock(return_value=client))
 
     if batch:
-        asyncio.run(server.place_batch_order('[{"market":"round","outcome":"UP","side":"SELL","shares":"1"}]', confirm=True))
+        asyncio.run(server.place_batch_order('[{"market":"round","outcome":"UP","side":"SELL","shares":"1","min_price":"0.50"}]', confirm=True))
     else:
-        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", confirm=True))
+        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))
 
     submit.assert_awaited_once()
     rows = _rows(state)
@@ -133,7 +133,7 @@ def test_sdk_exception_is_unknown_and_not_retried(state, monkeypatch):
     client = Mock(place_market_order=submit, close=AsyncMock())
     monkeypatch.setattr(server.clientmod, "build_secure_client", AsyncMock(return_value=client))
     with pytest.raises(TimeoutError):
-        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", confirm=True))
+        asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))
     submit.assert_awaited_once()
     assert _rows(state)[-1]["outcome"] == "unknown"
     assert "SECRET_EXCEPTION" not in json.dumps(_rows(state))
@@ -150,7 +150,7 @@ def test_audit_failure_after_submit_preserves_sdk_response(state, monkeypatch):
 
     client = Mock(place_market_order=AsyncMock(side_effect=submit), close=AsyncMock())
     monkeypatch.setattr(server.clientmod, "build_secure_client", AsyncMock(return_value=client))
-    response = asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", confirm=True))
+    response = asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))
     assert response == {"status": "matched"}
     client.place_market_order.assert_awaited_once()
     assert asyncio.run(server.guard_status())["audit"]["failures"] == 1

@@ -46,6 +46,15 @@ def _manager_with(handle_dropped: int = 0):
     return m, h, st
 
 
+def test_ws_book_without_tick_keeps_authoritative_rest_tick():
+    from types import SimpleNamespace
+
+    stream = AssetStream(asset_id="1")
+    stream.apply_book(SimpleNamespace(tick_size="0.001"), 1, "clob_rest_snapshot")
+    stream.apply_book(SimpleNamespace(), 2, "clob_ws")
+    assert stream.snapshot_dict(now_ms=2)["tick_size"] == "0.001"
+
+
 def test_book_applies():
     _m, _h, st = _manager_with()
     st.apply_book(_book(0.60, 1000), local_now_ms=1000)
@@ -221,7 +230,7 @@ def test_live_top_of_book_refreshes_partial_ws_book_from_rest(monkeypatch, missi
     st = AssetStream(asset_id="A1")
     st.apply_book(_book(0.60, 2000), local_now_ms=2000)
     if missing == "tick_size":
-        st.book["tick_size"] = None
+        st.book["tick_size"] = st.tick_size = None
     else:
         st.book["asks"] = []
 
@@ -257,3 +266,315 @@ def test_midpoint_matches_book():
     snap = st.snapshot_dict(now_ms=2000)
     mid = (Decimal(str(snap["best_bid"])) + Decimal(str(snap["best_ask"]))) / 2
     assert mid == Decimal("0.34")  # (0.33+0.35)/2
+
+
+class _StreamHandle:
+    dropped = 0
+
+    def __init__(self):
+        self.events = asyncio.Queue()
+        self.close_started = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.close_gate = None
+        self.close_calls = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        event = await self.events.get()
+        if event is None:
+            raise StopAsyncIteration
+        if isinstance(event, Exception):
+            raise event
+        return event
+
+    async def close(self):
+        self.close_calls += 1
+        self.close_started.set()
+        if self.close_gate is not None:
+            await self.close_gate.wait()
+        self.closed.set()
+
+
+class _StreamClient:
+    def __init__(self):
+        self.handles = {}
+
+    async def subscribe(self, spec):
+        handle = _StreamHandle()
+        self.handles.setdefault(spec.asset_ids[0], []).append(handle)
+        return handle
+
+
+async def _until(predicate):
+    async with asyncio.timeout(1):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+def test_watchdog_times_out_stalled_rest_without_blocking_other_assets():
+    async def case():
+        slow_started = asyncio.Event()
+        slow_timed_out = asyncio.Event()
+        attempts = {}
+        loop = asyncio.get_running_loop()
+
+        class Client(_StreamClient):
+            async def get_order_book(self, *, asset_id):
+                attempts.setdefault(asset_id, []).append(loop.time())
+                if asset_id == "slow":
+                    slow_started.set()
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        slow_timed_out.set()
+                await slow_started.wait()
+                return _book(0.61, 1000)
+
+        m = LiveBookManager({"no_event_ms": 0, "watchdog_tick_s": 0.001,
+                             "fallback_timeout_s": 0.05, "fallback_cooldown_s": 0.15})
+        m._client = Client()
+        try:
+            await m.subscribe("slow")
+            fast = await m.subscribe("fast")
+            await _until(lambda: "fast" in attempts and fast.book_source == "clob_rest_snapshot")
+            assert not slow_timed_out.is_set(), "fast must complete while slow is pending"
+            await _until(slow_timed_out.is_set)
+            assert len(attempts["slow"]) == 1
+            await _until(lambda: all(len(attempts[aid]) >= 2 for aid in ("slow", "fast")))
+            for first, second, *_ in attempts.values():
+                assert second - first >= 0.15
+        finally:
+            await m.close()
+
+    asyncio.run(case())
+
+
+def test_watchdog_expires_only_valid_windows_after_the_grace_boundary(monkeypatch):
+    from polymarket_mcp import live as livemod
+
+    async def case():
+        now_ms = 1_260_000
+        monkeypatch.setattr(livemod, "_now_ms", lambda: now_ms)
+        m = LiveBookManager({"watchdog_tick_s": 0.001})
+        m._client = _StreamClient()
+        try:
+            await m.subscribe("known", window_start=900)
+            await m.subscribe("unknown")
+            await m.subscribe("unaligned", window_start=899)
+            await m.subscribe("negative", window_start=-300)
+            handle, = m._client.handles["known"]
+            await asyncio.sleep(0.01)
+            assert m.get_state("known") is not None  # exactly start + 360s
+            now_ms += 1
+            await _until(handle.closed.is_set)
+            assert m.get_state("known") is None
+            assert set(m.status_snapshot()["assets"]) == {"unknown", "unaligned", "negative"}
+            assert m._client.handles["known"] == [handle]
+        finally:
+            await m.close()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("end", [None, RuntimeError("reader failed")], ids=["eof", "error"])
+def test_dead_reader_invalidates_releases_and_resubscribes_after_cooldown(end):
+    async def case():
+        loop = asyncio.get_running_loop()
+        attempts = []
+
+        class Client(_StreamClient):
+            async def subscribe(self, spec):
+                attempts.append(loop.time())
+                return await super().subscribe(spec)
+
+        m = LiveBookManager({"watchdog_tick_s": 0.002, "fallback_cooldown_s": 0.05})
+        m._client = Client()
+        try:
+            st = await m.subscribe("A1")
+            first, = m._client.handles["A1"]
+            first.events.put_nowait(_evt(1000))
+            await _until(lambda: st.book is not None)
+            ended_at = loop.time()
+            first.events.put_nowait(end)
+            await _until(first.closed.is_set)
+            assert st.book is None
+            assert st.availability() == "stale"
+            assert st.reconnections == 1
+            assert len(attempts) == 1
+            await _until(lambda: len(attempts) == 2)
+            assert attempts[1] - ended_at >= 0.05
+            assert m.get_state("A1") is st
+            second = m._client.handles["A1"][1]
+            second.events.put_nowait(_evt(1001, price=0.63))
+            await _until(lambda: st.book is not None)
+            assert st.snapshot_dict()["best_bid"] == "0.63"
+        finally:
+            await m.close()
+        assert first.close_calls == second.close_calls == 1
+
+    asyncio.run(case())
+
+
+def test_subscribe_timeout_leaves_no_orphan_subscription():
+    async def case():
+        class Client(_StreamClient):
+            async def subscribe(self, spec):
+                await asyncio.Future()
+
+        m = LiveBookManager({"subscribe_timeout_s": 0.01})
+        m._client = Client()
+        finished, _ = await asyncio.wait({asyncio.create_task(m.subscribe("A1"))}, timeout=0.1)
+        await m.close()
+        assert finished, "subscribe must time out before the outer deadline"
+        task, = finished
+        with pytest.raises(TimeoutError):
+            task.result()
+        assert not m.status_snapshot()["assets"]
+
+    asyncio.run(case())
+
+
+def test_invalid_asset_fails_subscription_without_leaving_pending_state():
+    from polymarket.errors import UserInputError
+
+    async def case():
+        m = LiveBookManager()
+        m._client = _StreamClient()
+        try:
+            with pytest.raises(UserInputError):
+                await asyncio.wait_for(m.subscribe(""), 0.1)
+            assert m.get_state("") is None
+        finally:
+            await m.close()
+
+    asyncio.run(case())
+
+
+def test_unsubscribe_cancels_explicit_rest_fallback_without_publishing():
+    async def case():
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        class Client(_StreamClient):
+            async def get_order_book(self, *, asset_id):
+                entered.set()
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                return _book(0.61, 1000)
+
+        m = LiveBookManager()
+        m._client = Client()
+        st = await m.subscribe("A1")
+        refreshing = asyncio.create_task(m._rest_fallback(st))
+        try:
+            await _until(entered.is_set)
+            await m.unsubscribe("A1")
+            assert cancelled.is_set()
+            assert st.book is None
+        finally:
+            gate.set()
+            await asyncio.gather(refreshing, return_exceptions=True)
+            await m.close()
+
+    asyncio.run(case())
+
+
+def test_concurrent_subscribers_share_one_handle():
+    async def case():
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+
+        class Client(_StreamClient):
+            async def subscribe(self, spec):
+                entered.set()
+                await gate.wait()
+                return await super().subscribe(spec)
+
+        m = LiveBookManager()
+        m._client = Client()
+        first = asyncio.create_task(m.subscribe("A1"))
+        await _until(entered.is_set)
+        second = asyncio.create_task(m.subscribe("A1", window_start=900))
+        await asyncio.sleep(0)
+        gate.set()
+        try:
+            st, other = await asyncio.wait_for(asyncio.gather(first, second), 1)
+            assert st is other
+            assert len(m._client.handles["A1"]) == 1
+            assert st.window_start == 900
+        finally:
+            await m.close()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("shutdown", ["unsubscribe", "close"])
+def test_shutdown_releases_handle_returned_by_cancelled_subscribe(shutdown):
+    async def case():
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+        cancelled = asyncio.Event()
+        handle = _StreamHandle()
+
+        class Client(_StreamClient):
+            async def subscribe(self, spec):
+                entered.set()
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                return handle
+
+        m = LiveBookManager()
+        m._client = Client()
+        subscribing = asyncio.create_task(m.subscribe("A1"))
+        await _until(entered.is_set)
+        teardown = m.close() if shutdown == "close" else m.unsubscribe("A1")
+        try:
+            await asyncio.wait_for(teardown, 1)
+            assert cancelled.is_set()
+            assert handle.closed.is_set()
+            assert handle.close_calls == 1
+            assert m.get_state("A1") is None
+        finally:
+            gate.set()
+            await asyncio.gather(subscribing, return_exceptions=True)
+            await m.close()
+
+    asyncio.run(case())
+
+
+@pytest.mark.parametrize("shutdown", ["unsubscribe", "close"])
+def test_shutdown_joins_in_progress_reader_release_without_resubscribing(shutdown):
+    async def case():
+        m = LiveBookManager({"watchdog_tick_s": 0.001, "fallback_cooldown_s": 0})
+        m._client = _StreamClient()
+        await m.subscribe("A1")
+        first, = m._client.handles["A1"]
+        first.close_gate = asyncio.Event()
+        release_started = asyncio.create_task(first.close_started.wait())
+        first.events.put_nowait(None)
+        stopping = None
+        try:
+            await asyncio.wait_for(release_started, 1)
+            teardown = m.close() if shutdown == "close" else m.unsubscribe("A1")
+            stopping = asyncio.create_task(teardown)
+            await _until(lambda: m.get_state("A1") is None)
+            assert not stopping.done(), "teardown must await handle release"
+            first.close_gate.set()
+            await asyncio.wait_for(stopping, 1)
+            assert first.closed.is_set()
+            assert first.close_calls == 1
+            assert m._client.handles["A1"] == [first]
+        finally:
+            first.close_gate.set()
+            if stopping is not None:
+                await stopping
+            await m.close()
+
+    asyncio.run(case())

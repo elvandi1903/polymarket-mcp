@@ -15,6 +15,25 @@ def test_autonomous_never_allows_privileged_tools(monkeypatch, name):
     assert server._autonomous_tool_allowed("search_markets") is False
 
 
+@pytest.mark.parametrize("operation", ["save_api_credentials", "revoke_api_credentials"])
+def test_credential_admin_is_not_registered_by_default(operation):
+    assert operation not in {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+
+
+@pytest.mark.parametrize("operation", ["save_api_credentials", "revoke_api_credentials"])
+def test_credential_admin_requires_explicit_confirmation(monkeypatch, operation):
+    from polymarket_mcp import credentials
+
+    def refuse(*args, **kwargs):
+        pytest.fail("credential admin mutation ran without confirmation")
+
+    monkeypatch.setattr(credentials, "save_credentials", refuse)
+    monkeypatch.setattr(credentials, "revoke_credentials", refuse)
+    args = ("key", "secret", "phrase") if operation == "save_api_credentials" else ()
+    with pytest.raises(server.safety.ValidationError, match="confirm=true"):
+        asyncio.run(getattr(server, operation)(*args))
+
+
 def test_autonomous_order_stays_dry_run(monkeypatch):
     from unittest.mock import AsyncMock
 
@@ -25,5 +44,5 @@ def test_autonomous_order_stays_dry_run(monkeypatch):
     monkeypatch.setattr(server, "_resolve_market", AsyncMock(return_value=(None, "111", "token_id", None)))
     secure = AsyncMock(side_effect=AssertionError)
     monkeypatch.setattr(server.clientmod, "build_secure_client", secure)
-    assert asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", confirm=True))["status"] == "DRY_RUN"
+    assert asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))["status"] == "DRY_RUN"
     secure.assert_not_awaited()

@@ -17,6 +17,7 @@ from .config import Settings
 MAX_BUY_SHARES = Decimal(5)
 MAX_BUY_PRICE = Decimal("0.72")
 MAX_BUY_SPEND = Decimal(5)
+MAX_SELL_SHARES = Decimal(5)
 # At this floor a 1.00 USD entry cannot exceed MAX_BUY_SHARES shares.
 MIN_BUY_ASK = Decimal("0.20")
 
@@ -38,8 +39,8 @@ def to_decimal(value: str | float, field: str) -> Decimal:
         d = Decimal(str(value))
     except (InvalidOperation, ValueError) as exc:
         raise ValidationError(f"{field} must be a number, got {value!r}") from exc
-    if d <= 0:
-        raise ValidationError(f"{field} must be > 0, got {value!r}")
+    if not d.is_finite() or d <= 0:
+        raise ValidationError(f"{field} must be finite and > 0, got {value!r}")
     return d
 
 
@@ -64,6 +65,15 @@ def check_notional(settings: Settings, amount: Decimal) -> None:
         raise ValidationError(
             f"Amount {amount} exceeds POLY_MAX_NOTIONAL cap {settings.max_notional}"
         )
+
+
+def check_sell(shares: Decimal | None, min_price: Decimal | None) -> None:
+    if shares is None:
+        raise ValidationError("SELL market order requires shares")
+    if shares > MAX_SELL_SHARES:
+        raise ValidationError(f"SELL shares exceed the {MAX_SELL_SHARES}-share cap")
+    if min_price is None or not 0 < min_price < 1:
+        raise ValidationError("SELL market order requires 0 < min_price < 1")
 
 
 def gate_result(settings: Settings, confirm: bool) -> dict:

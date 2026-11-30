@@ -194,6 +194,12 @@ def _tool(func):
     return func
 
 
+def _credential_admin_tool(func):
+    if os.getenv("POLY_ENABLE_CREDENTIAL_ADMIN") == "1":
+        return _tool(func)
+    return func
+
+
 def _settings() -> Settings:
     """Read env fresh per call so tests/in-process callers can set vars."""
     return Settings.from_env()
@@ -510,8 +516,8 @@ async def place_market_order(
     mnp = safety.to_decimal(min_price, "min_price") if min_price else None
     if s == "BUY" and amt is None:
         raise safety.ValidationError("BUY market order requires amount (USD notional)")
-    if s == "SELL" and shr is None:
-        raise safety.ValidationError("SELL market order requires shares")
+    if s == "SELL":
+        safety.check_sell(shr, mnp)
     gate = safety.gate_result(st, confirm and not _autonomous())
     if gate["live"] and s == "BUY":
         observability.decision("live_buy_blocked")
@@ -856,13 +862,11 @@ async def list_saved_credentials() -> dict:
     return creds.saved_summary()
 
 
-@_tool
-async def save_api_credentials(api_key: str, secret: str, passphrase: str) -> dict:
-    """Persist supplied credentials to the 0600 file (atomic write).
-
-    The values are written only to disk; the response contains no secret.
-    Prefer populating POLY_API_* via env for ephemeral runs.
-    """
+@_credential_admin_tool
+async def save_api_credentials(api_key: str, secret: str, passphrase: str, confirm: bool = False) -> dict:
+    """Persist supplied credentials atomically; requires confirm=true."""
+    if confirm is not True:
+        raise safety.ValidationError("Saving API credentials requires confirm=true")
     from polymarket.models.clob.api_key import ApiKeyCreds
 
     import polymarket_mcp.credentials as creds
@@ -870,14 +874,12 @@ async def save_api_credentials(api_key: str, secret: str, passphrase: str) -> di
     return creds.save_credentials(ApiKeyCreds(apiKey=api_key, secret=secret, passphrase=passphrase))
 
 
-@_tool
-async def revoke_api_credentials(rotate: bool = False, new_nonce: int = 0) -> dict:
-    """Delete the API key currently in use (DELETE /auth/api-key).
-
-    rotate=True derives a fresh credential first (new_nonce required) so the
-    account is never left keyless. Otherwise all CLOB auth for this nonce
-    stops immediately. State-changing: confirm your intent before calling.
-    """
+@_credential_admin_tool
+async def revoke_api_credentials(rotate: bool = False, new_nonce: int | None = None,
+                                 confirm: bool = False) -> dict:
+    """Revoke the active supplied key; rotation persists its replacement first."""
+    if confirm is not True:
+        raise safety.ValidationError("Revoking API credentials requires confirm=true")
     import polymarket_mcp.credentials as creds
 
     st = _settings()
@@ -886,7 +888,7 @@ async def revoke_api_credentials(rotate: bool = False, new_nonce: int = 0) -> di
         provided = creds.load_credentials(creds.DEFAULT_PATH)
     if provided is None:
         return {"status": "revoke_failed", "error": "No credentials configured"}
-    return await creds.revoke_credentials(st, provided, rotate=rotate, new_nonce=new_nonce or None)
+    return await creds.revoke_credentials(st, provided, rotate=rotate, new_nonce=new_nonce)
 
 
 # -------------------------------------------------------------- ORDER OPS --
@@ -1048,6 +1050,12 @@ async def place_batch_order(
     for req in reqs:
         if not isinstance(req, dict):
             raise safety.ValidationError("each order must be a JSON object")
+        side = safety.validate_side(req.get("side", ""))
+        if side == "SELL":
+            safety.check_sell(
+                safety.to_decimal(req["shares"], "shares") if req.get("shares") else None,
+                safety.to_decimal(req["min_price"], "min_price") if req.get("min_price") else None,
+            )
         _mkt, asset_id, how, constraints = await _resolve_market(req["market"], safety.validate_outcome(req["outcome"]))
         if constraints:
             constraints_full = {**constraints, "asset_id": asset_id, "asset_id_via": how}
@@ -1128,15 +1136,16 @@ async def check_closed_only_mode() -> dict:
         await client.close()
 
 
+_BUY_TIMEOUT_S = 8.0
+
+
 async def _buy_readiness(now: float, max_age: float) -> dict:
     """Shared prerequisite check. Returns reasons plus per-side book data."""
-    from . import live, ptb
     from .resolution import window_bounds
 
     start, _, slug = window_bounds(int(now) // 300 * 300)
     reasons: list[str] = []
     assets: dict[str, str] = {}
-    books: dict[str, dict] = {}
 
     try:
         pub = clientmod.build_public_client()
@@ -1168,14 +1177,24 @@ async def _buy_readiness(now: float, max_age: float) -> dict:
     except Exception:
         reasons.append("closed_only_unverified")
 
-    if int(now) // 300 * 300 != start or int(time.time()) // 300 * 300 != start:
-        return {"window_start": start, "slug": slug, "reasons": ["round_changed"],
-                "assets": assets, "books": books}
+    observed_at = time.time()
+    if int(observed_at) // 300 * 300 != start:
+        reasons = ["round_changed"]
+        books = {}
+    else:
+        feed_reasons, books = _buy_feed_snapshot(start, observed_at, max_age, assets)
+        reasons.extend(feed_reasons)
+    return {"window_start": start, "slug": slug, "reasons": reasons,
+            "assets": assets, "books": books}
 
+
+def _buy_feed_snapshot(start: int, now: float, max_age: float, assets: dict) -> tuple[list[str], dict]:
+    from . import live, ptb
+
+    reasons = []
+    books = {}
     feed = ptb._FEED
-    record = feed.captured(start) if feed is not None else None
-    if (record is None or record.status != "captured" or record.ptb is None
-            or not record.ptb.is_finite() or record.ptb <= 0):
+    if feed is None or not feed.opening_valid(start):
         reasons.append("ptb_not_captured")
     elif (not feed._running or feed.auth_failed or feed.last_twap_at < start
           or not 0 <= now - feed.last_twap_at <= max_age):
@@ -1193,14 +1212,15 @@ async def _buy_readiness(now: float, max_age: float) -> dict:
         else:
             try:
                 ask = min(decimal.Decimal(str(row["price"])) for row in stream.book["asks"])
-                tick = decimal.Decimal(str(stream.book.get("tick_size") or 0))
+                tick = decimal.Decimal(str(stream.tick_size or stream.book.get("tick_size") or 0))
+                if not ask.is_finite() or not 0 < ask < 1 or not tick.is_finite():
+                    raise ValueError
             except (KeyError, TypeError, decimal.InvalidOperation, ValueError):
                 reasons.append(f"book_{side}_invalid")
                 continue
             books[side] = {"best_ask": ask, "tick_size": tick}
 
-    return {"window_start": start, "slug": slug, "reasons": reasons,
-            "assets": assets, "books": books}
+    return reasons, books
 
 
 @_tool
@@ -1218,7 +1238,11 @@ async def check_buy_readiness() -> dict:
         observability.decision("readiness_blocked")
         return {"window_start": start, "prerequisites_met": False,
                 "reasons": ["invalid_POLY_MAX_PTB_AGE_S"], "live_buy_allowed": False}
-    snapshot = await _buy_readiness(time.time(), max_age)
+    try:
+        async with asyncio.timeout(_BUY_TIMEOUT_S):
+            snapshot = await _buy_readiness(time.time(), max_age)
+    except TimeoutError:
+        snapshot = {"window_start": start, "reasons": ["readiness_timeout"]}
     reasons = snapshot["reasons"]
     observability.decision("readiness_blocked" if reasons else "readiness_met_live_buy_disabled")
     return {"window_start": snapshot["window_start"], "prerequisites_met": not reasons,
@@ -1257,141 +1281,223 @@ async def _resolution_winner(window_start: int) -> str | None:
     payload = await get_btc5m_resolution(window_start)
     winner = None
     if payload.get("state") == "resolved":
-        winner = (payload.get("winner") or "").upper() or None
+        candidate = (payload.get("winner") or "").upper()
+        if candidate in ("UP", "DOWN"):
+            winner = candidate
     _RESOLUTION_CACHE[window_start] = (winner, time.time())
     return winner
 
 
+async def _buy_loss_report(ledger, start: int, cfg, *, persist: bool) -> dict:
+    from . import round_guard
+
+    day = round_guard.day_of(start)
+    rows = [row for row in ledger.all_rows()
+            if row["round"] + 300 <= start and row["status"] != "no_fill"]
+    resolutions = {row["round"]: row["winner"] for row in rows if row.get("winner")}
+    needed = []
+    streak_floor = 0
+    for row in reversed(rows):
+        window = row["round"]
+        if row["day"] != day and streak_floor:
+            break
+        winner = resolutions.get(window)
+        if not winner and row.get("outcome"):
+            needed.append(row)
+        if not streak_floor and (row.get("streak_marked")
+                                 or (row["status"] == "matched" and winner == row["outcome"])):
+            streak_floor = window
+
+    try:
+        async with asyncio.timeout(_BUY_TIMEOUT_S):
+            for index in range(0, len(needed), 4):
+                batch = [row for row in needed[index:index + 4]
+                         if row["day"] == day or row["round"] > streak_floor]
+                if not batch:
+                    break
+                winners = await asyncio.gather(*(_resolution_winner(row["round"]) for row in batch))
+                for row, winner in zip(batch, winners):
+                    if winner is None:
+                        continue
+                    window = row["round"]
+                    winner = ledger.cache_winner(window, winner) if persist else winner
+                    resolutions[window] = winner
+                    if row["status"] == "matched" and winner == row["outcome"]:
+                        streak_floor = max(streak_floor, window)
+    except TimeoutError:
+        pass
+
+    return round_guard.loss_report(
+        rows, resolutions, day=day, max_daily_loss=cfg.max_daily_loss,
+        max_consecutive_losses=cfg.max_consecutive_losses)
+
+
+def _buy_price_error(cfg, limit, book) -> tuple[str, str] | None:
+    if book is None:
+        return "book_missing", "no fresh book for the requested outcome"
+    ask, tick = book["best_ask"], book["tick_size"]
+    if tick <= 0:
+        return "invalid_tick", "tick size unavailable"
+    if limit % tick != 0:
+        return "price_off_tick", f"max_price {limit} is not a multiple of {tick}"
+    if ask < safety.MIN_BUY_ASK:
+        return "ask_below_floor", f"best ask {ask} below {safety.MIN_BUY_ASK}"
+    if ask > limit:
+        return "ask_above_limit", f"best ask {ask} above max_price {limit}"
+    if limit > ask + tick * cfg.max_slippage_ticks:
+        return "slippage_exceeded", f"max_price {limit} exceeds ask {ask} + {cfg.max_slippage_ticks} tick(s)"
+    if cfg.usd > ask * safety.MAX_BUY_SHARES:
+        return "share_cap_exceeded", f"USD {cfg.usd} at ask {ask} exceeds {safety.MAX_BUY_SHARES} shares"
+    return None
+
+
+class _BuyPrePostRejected(Exception):
+    pass
+
+
 @observability.audit_tool
 async def place_btc5m_buy(outcome: str, max_price: str) -> dict:
-    """Autonomous BTC 5m FAK BUY. Not registered unless explicitly enabled."""
-    from . import buy_config, halt, round_guard
+    """Autonomous BTC 5m FAK BUY (guard-only when POLY_ALLOW_LIVE=0)."""
+    from . import buy_config, halt
 
     now = time.time()
     start = int(now) // 300 * 300
     slug = f"btc-updown-5m-{start}"
-    try:
-        requested = safety.validate_outcome(outcome)
-    except safety.ValidationError as exc:
-        return _buy_reject("invalid_outcome", str(exc), slug=slug, outcome=str(outcome))
 
-    # (a) gate
-    if not _settings().allow_live:
-        return _buy_reject("live_disabled", "POLY_ALLOW_LIVE must be 1", slug=slug, outcome=outcome)
+    def reject(code: str, message: str) -> dict:
+        return _buy_reject(code, message, slug=slug, outcome=outcome)
+
+    try:
+        canonical = "UP" if safety.validate_outcome(outcome) == "yes" else "DOWN"
+    except safety.ValidationError as exc:
+        return reject("invalid_outcome", str(exc))
+    settings = _settings()
     if not _LIVE_BUY_AT_START:
-        return _buy_reject("not_enabled", "POLY_AUTONOMOUS_LIVE_BUY is not 1 at process start",
-                           slug=slug, outcome=outcome)
+        return reject("not_enabled", "Autonomous BUY is not enabled at process start")
     latched = halt.read()
     if latched is not None:
-        return _buy_reject("halted", f"HALT: {latched.get('reason')}", slug=slug, outcome=outcome)
-
-    # (b) + (c) required limits and amount
+        return reject("halted", f"HALT: {latched.get('reason')}")
     try:
         cfg = buy_config.load()
     except safety.ValidationError as exc:
-        return _buy_reject("invalid_config", str(exc), slug=slug, outcome=outcome)
+        return reject("invalid_config", str(exc))
 
-    # (d) entry window
-    elapsed = now - start
-    if not cfg.entry_min_s <= elapsed <= cfg.entry_max_s:
-        return _buy_reject("outside_entry_window",
-                           f"elapsed {elapsed:.1f}s outside [{cfg.entry_min_s}, {cfg.entry_max_s}]",
-                           slug=slug, outcome=outcome)
+    def timing_error(at: float) -> tuple[str, str] | None:
+        if int(at) // 300 * 300 != start:
+            return "round_changed", "the BTC 5m round changed"
+        elapsed = at - start
+        if not cfg.entry_min_s <= elapsed <= cfg.entry_max_s:
+            return "outside_entry_window", f"elapsed {elapsed:.1f}s outside [{cfg.entry_min_s}, {cfg.entry_max_s}]"
+        return None
 
-    # (e) prerequisites
-    ready = await _buy_readiness(now, cfg.max_ptb_age_s)
-    if ready["reasons"]:
-        return _buy_reject("prerequisite_failed", ",".join(ready["reasons"]),
-                           slug=slug, outcome=outcome)
-
-    # (f) requested price vs cap and tick
+    if error := timing_error(now):
+        return reject(*error)
     try:
         limit = safety.to_decimal(max_price, "max_price")
     except safety.ValidationError as exc:
-        return _buy_reject("invalid_max_price", str(exc), slug=slug, outcome=outcome)
+        return reject("invalid_max_price", str(exc))
     if limit > cfg.price_cap:
-        return _buy_reject("price_above_cap", f"max_price {limit} exceeds cap {cfg.price_cap}",
-                           slug=slug, outcome=outcome)
+        return reject("price_above_cap", f"max_price {limit} exceeds cap {cfg.price_cap}")
 
-    # (g) live book for the chosen outcome
-    book = ready["books"].get("UP" if requested == "yes" else "DOWN")
-    if book is None:
-        return _buy_reject("book_missing", "no fresh book for the requested outcome",
-                           slug=slug, outcome=outcome)
-    ask, tick = book["best_ask"], book["tick_size"]
-    if tick <= 0:
-        return _buy_reject("invalid_tick", "tick size unavailable", slug=slug, outcome=outcome)
-    if limit % tick != 0:
-        return _buy_reject("price_off_tick", f"max_price {limit} is not a multiple of {tick}",
-                           slug=slug, outcome=outcome)
-    if ask < safety.MIN_BUY_ASK:
-        return _buy_reject("ask_below_floor", f"best ask {ask} below {safety.MIN_BUY_ASK}",
-                           slug=slug, outcome=outcome)
-    if ask > limit:
-        return _buy_reject("ask_above_limit", f"best ask {ask} above max_price {limit}",
-                           slug=slug, outcome=outcome)
-    ceiling = ask + tick * cfg.max_slippage_ticks
-    if limit > ceiling:
-        return _buy_reject("slippage_exceeded",
-                           f"max_price {limit} exceeds ask {ask} + {cfg.max_slippage_ticks} tick(s)",
-                           slug=slug, outcome=outcome)
-    send_limit = min(limit, ceiling)
-
-    # (h) no unreconciled claims within the recent-round window
-    pending = _buy_ledger().unreconciled(now=int(now))
-    if pending:
-        return _buy_reject("unreconciled_claim", f"unresolved rounds: {pending}",
-                           slug=slug, outcome=outcome)
-
-    # (i) loss limits
     try:
         ledger = _buy_ledger()
-        rows = ledger.rows_for_day(round_guard.day_of(now))
-        resolutions = {}
-        for row in rows:
-            # Unknown rows whose round resolved are charged conservatively.
-            if row["status"] in ("matched", "unknown") and row.get("outcome"):
-                resolutions[row["round"]] = await _resolution_winner(row["round"])
-        report = round_guard.loss_report(
-            rows, resolutions, max_daily_loss=cfg.max_daily_loss,
-            max_consecutive_losses=cfg.max_consecutive_losses)
+        pending = ledger.unreconciled(now=int(now))
+        if pending:
+            return reject("unreconciled_claim", f"unresolved rounds: {pending}")
+        if ledger.claim(start) is not None:
+            return reject("reservation_rejected", "BUY round already claimed")
+        report = await _buy_loss_report(ledger, start, cfg, persist=settings.allow_live)
     except Exception as exc:
-        return _buy_reject("loss_check_failed", type(exc).__name__, slug=slug, outcome=outcome)
-    if report["reasons"]:
-        halt.write(report["reasons"][0], daily_loss_usd=report["daily_loss_usd"],
-                   consecutive_losses=report["consecutive_losses"], window_start=start)
-        return _buy_reject("loss_limit", ",".join(report["reasons"]), slug=slug, outcome=outcome)
+        return reject("loss_check_failed", type(exc).__name__)
 
-    canonical = "UP" if requested == "yes" else "DOWN"
+    known_loss = decimal.Decimal(report["confirmed_daily_loss_usd"])
+    confirmed_streak = report["confirmed_consecutive_losses"]
+    loss_reasons = []
+    if known_loss > cfg.max_daily_loss:
+        loss_reasons.append("daily_loss_limit")
+    if confirmed_streak >= cfg.max_consecutive_losses:
+        loss_reasons.append("consecutive_loss_limit")
+    if loss_reasons:
+        if settings.allow_live:
+            halt.write(loss_reasons[0], daily_loss_usd=str(known_loss),
+                       consecutive_losses=confirmed_streak, window_start=start)
+            if "consecutive_loss_limit" in loss_reasons:
+                ledger.mark_streak(report["last_loss_round"])
+        return reject("loss_limit", ",".join(loss_reasons))
+    if known_loss + cfg.usd > cfg.max_daily_loss:
+        return reject("loss_headroom", "daily loss plus the next BUY exceeds the UTC loss limit")
+    possible_loss = decimal.Decimal(report["worst_case_daily_loss_usd"])
+    if (report["worst_case_consecutive_losses"] >= cfg.max_consecutive_losses
+            or possible_loss + cfg.usd > cfg.max_daily_loss):
+        return reject("resolution_pending", "unsettled rounds may exhaust a loss limit")
 
-    # execute
     try:
-        ledger.reserve(start, cfg.budget_cost, cfg.max_daily_notional, now=int(now), slug=slug,
-                       outcome=canonical, max_price=str(send_limit), notional=str(cfg.usd))
+        async with asyncio.timeout(_BUY_TIMEOUT_S):
+            ready = await _buy_readiness(time.time(), cfg.max_ptb_age_s)
+    except TimeoutError:
+        return reject("readiness_timeout", "readiness exceeded 8 seconds")
+    if ready["window_start"] != start:
+        return reject("round_changed", "the BTC 5m round changed")
+    if ready["reasons"]:
+        return reject("prerequisite_failed", ",".join(ready["reasons"]))
+    if error := _buy_price_error(cfg, limit, ready["books"].get(canonical)):
+        return reject(*error)
+
+    reserve_at = time.time()
+    if error := timing_error(reserve_at):
+        return reject(*error)
+    if halt.read() is not None:
+        return reject("halted", "HALT is set")
+    try:
+        if not settings.allow_live:
+            ledger.check_reservation(start, cfg.budget_cost, cfg.max_daily_notional, now=int(reserve_at))
+            observability.decision("dry_run")
+            return {"slug": slug, "outcome": canonical, "status": "dry_run", "code": "live_disabled"}
+        ledger.reserve(start, cfg.budget_cost, cfg.max_daily_notional, now=int(reserve_at), slug=slug,
+                       outcome=canonical, max_price=str(limit), notional=str(cfg.usd))
     except safety.ValidationError as exc:
-        return _buy_reject("reservation_rejected", str(exc), slug=slug, outcome=outcome)
+        return reject("reservation_rejected", str(exc))
 
-    try:
-        observability.decision("allowed")
-        client = await clientmod.build_secure_client(_settings())
-    except BaseException:
-        ledger.abort(start)
-        raise
-
+    client = None
+    marked = posted = False
     try:
         try:
-            response = await observability.submit(
-                client.place_market_order,
-                asset_id=ready["assets"]["UP" if requested == "yes" else "DOWN"],
-                side="BUY", amount=str(cfg.usd), max_price=str(send_limit), order_type="FAK",
-                builder_code=_settings().builder_code or None,
-                on_sdk_call=lambda: ledger.mark_submitted(start))
-        except observability.AuditUnavailable:
-            # The SDK method was never invoked, so the claim is untouched.
-            ledger.abort(start)
-            raise
-        except BaseException:
-            ledger.finish(start, None)
+            async with asyncio.timeout(_BUY_TIMEOUT_S):
+                client = await clientmod.build_secure_client(settings)
+        except TimeoutError:
+            return reject("client_timeout", "client build exceeded 8 seconds")
+        try:
+            async with asyncio.timeout(_BUY_TIMEOUT_S):
+                signed = await client.create_market_order(
+                    asset_id=ready["assets"][canonical], side="BUY", amount=str(cfg.usd),
+                    max_price=str(limit), order_type="FAK", builder_code=settings.builder_code or None)
+        except TimeoutError:
+            return reject("signing_timeout", "order signing exceeded 8 seconds")
+        observability.decision("allowed")
+
+        def before_post() -> None:
+            nonlocal marked, posted
+            ledger.mark_submitted(start)
+            marked = True
+            at = time.time()
+            error = timing_error(at)
+            if error is None and halt.read() is not None:
+                error = "halted", "HALT is set"
+            if error is None:
+                reasons, books = _buy_feed_snapshot(start, at, cfg.max_ptb_age_s, ready["assets"])
+                error = (("prerequisite_failed", ",".join(reasons)) if reasons else
+                         _buy_price_error(cfg, limit, books.get(canonical)))
+            if error is not None:
+                raise _BuyPrePostRejected(*error)
+            posted = True
+
+        try:
+            response = await observability.submit(client.post_order, signed, on_sdk_call=before_post)
+        except _BuyPrePostRejected as exc:
+            return reject(*exc.args)
+        except (Exception, asyncio.CancelledError):
+            if posted:
+                ledger.finish(start, None)
             raise
         ledger.finish(start, response)
         status = getattr(response, "status", None) or getattr(response, "code", None) or "unknown"
@@ -1402,7 +1508,12 @@ async def place_btc5m_buy(outcome: str, max_price: str) -> dict:
             result["message"] = str(getattr(response, "message", ""))[:200]
         return result
     finally:
-        await client.close()
+        try:
+            if not posted:
+                ledger.abort(start, before_post=marked)
+        finally:
+            if client is not None:
+                await client.close()
 
 
 if _LIVE_BUY_AT_START:
@@ -1467,11 +1578,13 @@ async def stop_ptb_feed() -> dict:
 
 
 @_tool
-async def ptb_status() -> dict:
+async def ptb_status(limit: int = 10) -> dict:
+    """Report feed health, totals, and up to 50 recent records."""
     from polymarket_mcp.ptb import get_feed
 
     feed = get_feed()
     recs = feed.store.list()
+    limit = max(0, min(limit, 50))
     return {
         "captured_count": len([r for r in recs if r.status == "captured"]),
         "unavailable_count": len([r for r in recs if r.status == "UNAVAILABLE"]),
@@ -1480,7 +1593,7 @@ async def ptb_status() -> dict:
         "auth_failed": feed.auth_failed,
         "last_error": feed.last_error,
         "last_points": feed.last_points(10),
-        "records": [r.__dict__ for r in recs],
+        "records": [r.__dict__ for r in recs[-limit:]] if limit else [],
     }
 
 

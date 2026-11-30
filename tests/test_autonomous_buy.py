@@ -46,9 +46,14 @@ def _wire(monkeypatch, tmp_path, *, ask="0.60", tick="0.01", reasons=(), now=STA
         "books": {side: {"best_ask": Decimal(ask), "tick_size": Decimal(tick)}
                   for side in ("UP", "DOWN")},
     }
-    monkeypatch.setattr(server, "_buy_readiness", AsyncMock(return_value=readiness))
+    monkeypatch.setattr(server, "_buy_readiness", AsyncMock(side_effect=lambda at, _: {
+        **readiness, "window_start": int(at) // 300 * 300,
+    }))
+    monkeypatch.setattr(server, "_buy_feed_snapshot", lambda *_: ([], readiness["books"]))
     submit = AsyncMock(return_value=_accepted() if response is None else response)
-    client = Mock(place_market_order=submit, close=AsyncMock())
+    sign = AsyncMock(return_value=object())
+    client = Mock(place_market_order=submit, create_market_order=sign,
+                  post_order=submit, close=AsyncMock())
     if build_error is not None:
         monkeypatch.setattr(server.clientmod, "build_secure_client",
                             AsyncMock(side_effect=build_error))
@@ -70,7 +75,8 @@ def test_accepted_buy_sends_fak_without_max_spend(monkeypatch, tmp_path):
     result = _buy(max_price="0.61")
 
     assert result == {"slug": SLUG, "outcome": "UP", "status": "matched"}
-    kwargs = w.submit.await_args.kwargs
+    kwargs = w.client.create_market_order.await_args.kwargs
+    w.submit.assert_awaited_once_with(w.client.create_market_order.return_value)
     assert kwargs["side"] == "BUY"
     assert kwargs["amount"] == "1.00"
     assert kwargs["order_type"] == "FAK"
@@ -95,13 +101,42 @@ def test_enable_flag_off_rejects(monkeypatch, tmp_path):
     w.submit.assert_not_awaited()
 
 
-def test_allow_live_off_rejects(monkeypatch, tmp_path):
+def test_allow_live_off_runs_guards_without_sign_or_reserve(monkeypatch, tmp_path):
     _env(monkeypatch)
     w = _wire(monkeypatch, tmp_path)
     monkeypatch.setattr(server, "_settings", lambda: Settings(allow_live=False))
 
-    assert _buy()["code"] == "live_disabled"
+    result = _buy()
+    assert result["status"] == "dry_run"
+    assert result["code"] == "live_disabled"
     w.submit.assert_not_awaited()
+    server.clientmod.build_secure_client.assert_not_awaited()
+    assert not w.ledger.path.exists()
+
+    assert _buy(max_price="0.99")["code"] == "price_above_cap"
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ("halt", "halted"), ("window", "outside_entry_window"), ("rollover", "round_changed"),
+])
+def test_changes_during_signing_block_post_and_release_claim(monkeypatch, tmp_path, change, code):
+    _env(monkeypatch)
+    w = _wire(monkeypatch, tmp_path)
+
+    async def sign(**kwargs):
+        assert w.ledger.claim(START) == "unknown"
+        if change == "halt":
+            halt.write("manual")
+        else:
+            delta = 91 if change == "window" else 340
+            monkeypatch.setattr(server, "time", NS(time=lambda: START + delta))
+        return object()
+
+    w.client.create_market_order = AsyncMock(side_effect=sign)
+    w.client.post_order = w.submit
+    assert _buy()["code"] == code
+    w.submit.assert_not_awaited()
+    assert w.ledger.claim(START) is None
 
 
 def test_halt_blocks_buy_but_not_sell(monkeypatch, tmp_path):
@@ -114,7 +149,7 @@ def test_halt_blocks_buy_but_not_sell(monkeypatch, tmp_path):
 
     monkeypatch.setattr(server, "_resolve_market",
                         AsyncMock(return_value=(NS(), "111", "token_id", None)))
-    sell = asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", confirm=True))
+    sell = asyncio.run(server.place_market_order("round", "UP", "SELL", shares="1", min_price="0.50", confirm=True))
     assert sell["status"] == "matched"
     w.submit.assert_awaited_once()
 
@@ -175,7 +210,7 @@ def test_entry_at_cap_is_accepted(monkeypatch, tmp_path):
     w = _wire(monkeypatch, tmp_path, ask="0.72")
 
     assert _buy(max_price="0.72")["status"] == "matched"
-    assert w.submit.await_args.kwargs["max_price"] == "0.72"
+    assert w.client.create_market_order.await_args.kwargs["max_price"] == "0.72"
 
 
 def test_lowered_env_cap_accepts_lower_ask(monkeypatch, tmp_path):
@@ -268,6 +303,90 @@ def test_consecutive_losses_write_halt(monkeypatch, tmp_path):
 
     assert _buy()["code"] == "loss_limit"
     assert halt.read()["reason"] == "consecutive_loss_limit"
+
+
+def test_oversized_buy_rejected_against_best_ask(monkeypatch, tmp_path):
+    _env(monkeypatch, POLY_BUY_USD="3.01")
+    w = _wire(monkeypatch, tmp_path)
+
+    assert _buy()["code"] == "share_cap_exceeded"
+    assert w.ledger.claim(START) is None
+    w.submit.assert_not_awaited()
+
+
+def test_resolution_uncertainty_does_not_write_halt(monkeypatch, tmp_path):
+    _env(monkeypatch, POLY_MAX_DAILY_LOSS="1.25")
+    w = _wire(monkeypatch, tmp_path)
+    w.ledger.reserve(START - 300, Decimal("1.10"), Decimal(5), now=START - 300,
+                     outcome="UP", notional="1.00")
+    w.ledger.resolve(START - 300, "matched")
+
+    assert _buy()["code"] == "resolution_pending"
+    assert halt.read() is None
+    w.submit.assert_not_awaited()
+
+
+def test_rejects_when_known_loss_and_next_buy_exceed_headroom(monkeypatch, tmp_path):
+    _env(monkeypatch, POLY_MAX_DAILY_LOSS="1.25")
+    w = _wire(monkeypatch, tmp_path)
+    w.ledger.reserve(START - 300, Decimal("1.10"), Decimal(5), now=START - 300,
+                     outcome="UP", notional="1.00")
+    w.ledger.resolve(START - 300, "matched")
+    monkeypatch.setattr(server, "_resolution_winner", AsyncMock(return_value="DOWN"))
+
+    assert _buy()["code"] == "loss_headroom"
+    assert halt.read() is None
+    w.submit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("stage", "code"), [("readiness", "readiness_timeout"),
+                                                 ("client", "client_timeout"), ("signing", "signing_timeout")])
+def test_buy_timeouts_never_post_or_keep_unsubmitted_claim(monkeypatch, tmp_path, stage, code):
+    _env(monkeypatch)
+    w = _wire(monkeypatch, tmp_path)
+    monkeypatch.setattr(server, "_BUY_TIMEOUT_S", 0.01)
+
+    async def stall(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    target = {
+        "readiness": server._buy_readiness, "client": server.clientmod.build_secure_client,
+        "signing": w.client.create_market_order,
+    }[stage]
+    target.side_effect = stall
+    assert _buy()["code"] == code
+    w.submit.assert_not_awaited()
+    assert w.ledger.claim(START) is None
+
+
+def test_resolution_lookups_are_bounded_and_skip_older_rounds_after_win(monkeypatch, tmp_path):
+    _env(monkeypatch, POLY_MAX_DAILY_LOSS="30")
+    from polymarket_mcp.buy_config import load
+
+    w = _wire(monkeypatch, tmp_path)
+    midnight = START // 86_400 * 86_400
+    for start in (midnight - 600, midnight - 300, midnight, midnight + 300, midnight + 600, midnight + 900):
+        w.ledger.reserve(start, Decimal("1.10"), Decimal(30), now=start, outcome="UP")
+        w.ledger.resolve(start, "matched")
+    w.ledger.cache_winner(midnight, "UP")
+    active = peak = 0
+    calls = []
+
+    async def winner(start):
+        nonlocal active, peak
+        calls.append(start)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return "DOWN"
+
+    monkeypatch.setattr(server, "_resolution_winner", winner)
+    report = asyncio.run(server._buy_loss_report(w.ledger, midnight + 1200, load(), persist=True))
+    assert calls == [midnight + 900, midnight + 600, midnight + 300]
+    assert peak == 3
+    assert report["confirmed_consecutive_losses"] == 3
+    assert w.ledger.cached_winner(midnight + 900) == "DOWN"
 
 
 def test_rejected_order_releases_budget_not_claim(monkeypatch, tmp_path):

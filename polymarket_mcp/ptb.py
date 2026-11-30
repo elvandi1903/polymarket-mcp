@@ -47,9 +47,8 @@ Unverified points (must be tested, not assumed):
 * U1. Exact field names/types in the ``price.crypto.twap`` wire format
   (``value`` string? ``full_accuracy_value`` string? ``timestamp`` RFC3339?)
   — to be confirmed by logging the first 10 raw messages.
-* U2. Which TWAP point becomes PTB: the tick exactly at ``t_start``, or the
-  first tick at/after ``t_start``? Docs say "TWAP at the start sets the
-  price to beat" but do not disambiguate.
+* U2. Which TWAP point becomes PTB: exact start is the default; an explicit
+  ``POLY_PTB_MAX_OFFSET_S`` may admit later whole seconds up to offset 30.
 * U3. Slug lookup via Gamma API (only visible in third-party repos, not
   official docs). Test it; if it fails, report it.
 
@@ -69,11 +68,12 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from .config import Settings
@@ -85,8 +85,8 @@ POLYBOLT_AUTH_CHANNEL = "*"
 SNAPSHOT_WINDOW_SECONDS = 120  # from contract: "last 2 minutes"
 STALL_SECONDS = 45             # from the user's stall spec
 SNAPSHOT_SECONDS = 120         # contract: snapshot covers last 2 minutes
-SNAPSHOT_MAX_OFFSET_S = 30     # snapshot point must be within 30s of window
-                               # start to be a plausible reconstruction (else UNAVAILABLE)
+MAX_OPENING_OFFSET_S = 30
+DEFAULT_PTB_FILE = "~/.config/polymarket-mcp/ptb.jsonl"
 MIN_PING_INTERVAL = 10.0       # lease control; actual control is server ping
 
 CLOSE_CODES = {
@@ -104,13 +104,9 @@ class PtbError(RuntimeError):
 
 def next_backoff(error: Exception, attempt: int) -> float:
     """Randomized backoff for reconnect depending on exception type."""
-    if isinstance(error, ConnectionError):
-        # abnormal closure
-        base = min(30.0, 1.0 * (2 ** attempt))
-        return random.uniform(0, base)  # full jitter
     if isinstance(error, TimeoutError):
         return random.uniform(0, 10.0)
-    return random.uniform(0, min(30.0, 1.0 * (2 ** attempt)))
+    return random.uniform(0, min(30.0, 2.0 ** min(attempt, 5)))
 
 
 # --------------------------------------------------------------------------
@@ -149,20 +145,31 @@ def parse_rfc3339(s: str) -> datetime:
         if ms > 10_000_000_000:  # milliseconds
             return datetime.fromtimestamp(ms / 1000.0, tz=UTC)
         return datetime.fromtimestamp(float(ms), tz=UTC)
-    return datetime.fromisoformat(s)
+    fraction = re.search(r"[Tt ][0-9:]+[.,]([0-9]+)", s)
+    if fraction and fraction[1][6:].strip("0"):
+        raise ValueError("timestamp precision exceeds microseconds")
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        raise ValueError("timestamp must include a timezone")
+    return dt.astimezone(UTC)
 
 
 def parse_twap_payload(payload: dict) -> list[dict]:
-    """Normalise a PriceCryptoTwapPayload to a list of {value, timestamp}.
-
-    Uses full_accuracy_value/timestamp when present, otherwise data[].
-    """
+    """Normalise full-accuracy, data and batch points in precedence order."""
     out: list[dict] = []
     ts = payload.get("timestamp")
-    if ts and payload.get("full_accuracy_value"):
+    if ts and payload.get("full_accuracy_value") is not None:
         out.append({"value": str(payload["full_accuracy_value"]), "timestamp": str(ts)})
-    for point in payload.get("data") or []:
-        out.append({"value": str(point["value"]), "timestamp": str(point["timestamp"])})
+
+    def add_points(points):
+        for point in points:
+            if isinstance(point, dict) and "value" in point and "timestamp" in point:
+                out.append({"value": str(point["value"]), "timestamp": str(point["timestamp"])})
+
+    add_points(payload.get("data") or [])
+    for batch in payload.get("batch") or []:
+        if isinstance(batch, dict):
+            add_points(batch.get("points") or [])
     return out
 
 
@@ -177,20 +184,43 @@ class PtbPoint:
             self.value = Decimal(str(self.value))
 
 
-def canonical_ptb_point(points: list[PtbPoint], t_start: int) -> PtbPoint | None:
-    """Choose the PTB point for a window. EXPERIMENTAL (U2).
-
-    Candidate rule, to be validated against UI: the first point whose
-    timestamp is >= t_start (second-aligned). "Exact t_start" is the
-    fallback if a point lands precisely on it.
-    """
-    if not points:
+def _configured_max_opening_offset() -> int | None:
+    raw = os.environ.get("POLY_PTB_MAX_OFFSET_S", "0").strip()
+    if not re.fullmatch(r"[0-9]+", raw):
         return None
-    t_start_dt = datetime.fromtimestamp(t_start, tz=UTC)
-    for p in points:
-        if p.timestamp >= t_start_dt:
-            return p
-    return None
+    try:
+        offset = int(raw)
+    except ValueError:
+        return None
+    return offset if offset <= MAX_OPENING_OFFSET_S else None
+
+
+def _positive_price(value: Decimal | None) -> bool:
+    return value is not None and value.is_finite() and value > 0
+
+
+def _valid_opening_timestamp(
+    timestamp: datetime | None, t_start: int, max_offset: int | None,
+) -> bool:
+    if max_offset is None or timestamp is None or timestamp.tzinfo is None or t_start % 300:
+        return False
+    return timestamp.microsecond == 0 and 0 <= timestamp.timestamp() - t_start <= max_offset
+
+
+def opening_offset_valid(timestamp: datetime | None, t_start: int) -> bool:
+    """Check an opening timestamp against the current environment policy."""
+    return _valid_opening_timestamp(timestamp, t_start, _configured_max_opening_offset())
+
+
+def canonical_ptb_point(points: list[PtbPoint], t_start: int) -> PtbPoint | None:
+    """Return the earliest point eligible under the configured opening policy."""
+    max_offset = _configured_max_opening_offset()
+    return min(
+        (p for p in points if _positive_price(p.value)
+         and _valid_opening_timestamp(p.timestamp, t_start, max_offset)),
+        key=lambda p: p.timestamp,
+        default=None,
+    )
 
 
 def settlement_outcome(record: PtbRecord | None) -> str | None:
@@ -225,14 +255,33 @@ class PtbRecord:
 class PtbStore:
     """In-memory + JSONL persistence. No state lost after restart."""
 
-    def __init__(self, file_path: str = "~/.config/polymarket-mcp/ptb.jsonl") -> None:
-        import os
+    def __init__(self, file_path: str | None = None) -> None:
+        if file_path is None:
+            file_path = os.environ.get("POLY_PTB_FILE") or DEFAULT_PTB_FILE
         self.path = os.path.expanduser(file_path)
+        self.max_opening_offset = _configured_max_opening_offset()
         self._data: dict[int, PtbRecord] = {}
         self._events: dict[int, asyncio.Event] = {}
-        self._os = os
+
+    def opening_valid(self, t_start: int) -> bool:
+        record = self.get(t_start)
+        return (record is not None and record.status == "captured" and _positive_price(record.ptb)
+                and _valid_opening_timestamp(record.point_timestamp, t_start, self.max_opening_offset))
 
     def load(self) -> None:
+        def price(raw: Any) -> Decimal | None:
+            try:
+                parsed = Decimal(str(raw))
+            except InvalidOperation:
+                return None
+            return parsed if _positive_price(parsed) else None
+
+        def timestamp(raw: Any) -> datetime | None:
+            try:
+                return parse_rfc3339(raw)
+            except (ValueError, TypeError, OverflowError, OSError):
+                return None
+
         if not os.path.exists(self.path):
             return
         with open(self.path, encoding="utf-8") as f:
@@ -244,32 +293,34 @@ class PtbStore:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                self._data[int(rec["t_start"])] = PtbRecord(
-                    t_start=int(rec["t_start"]),
+                t_start = int(rec["t_start"])
+                close_ts = timestamp(rec.get("close_ts"))
+                close = price(rec.get("close_ptb"))
+                if close_ts is None or close_ts.microsecond or close_ts.timestamp() != t_start + 300:
+                    close = None
+                record = PtbRecord(
+                    t_start=t_start,
                     slug=rec["slug"],
-                    ptb=Decimal(str(rec["ptb"])) if rec.get("ptb") else None,
-                    point_timestamp=parse_rfc3339(rec["point_timestamp"])
-                    if rec.get("point_timestamp") else None,
+                    ptb=price(rec.get("ptb")),
+                    point_timestamp=timestamp(rec.get("point_timestamp")),
                     source=rec.get("source", "polybolt"),
                     received_at=float(rec.get("received_at", 0.0)),
                     reconstructed_from_snapshot=bool(rec.get("reconstructed_from_snapshot", False)),
                     status=rec.get("status", "UNAVAILABLE"),
                     note=rec.get("note", ""),
-                    close_ptb=Decimal(str(rec["close_ptb"])) if rec.get("close_ptb") else None,
-                    close_ts=rec.get("close_ts") or None,
+                    close_ptb=close,
+                    close_ts=rec["close_ts"] if close is not None else None,
                 )
+                self._data[t_start] = record
+                if not self.opening_valid(t_start):
+                    if record.status == "captured":
+                        record.note = "invalid_opening"
+                    record.status = "UNAVAILABLE"
+                    record.ptb = None
 
     def put(self, record: PtbRecord) -> None:
         self._data[record.t_start] = record
-        import os
-
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        try:
-            os.chmod(os.path.dirname(self.path), 0o700)
-        except OSError:
-            pass
-        # write via O_CREAT with 0o600 when creating, mirroring credentials.py
-        existed = os.path.exists(self.path)
+        os.makedirs(os.path.dirname(self.path) or ".", mode=0o700, exist_ok=True)
         fd = os.open(self.path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
         try:
             line = json.dumps(
@@ -292,11 +343,6 @@ class PtbStore:
             os.write(fd, line.encode("utf-8"))
         finally:
             os.close(fd)
-        if not existed:
-            try:
-                os.chmod(self.path, 0o600)
-            except OSError:
-                pass
         ev = self._events.get(record.t_start)
         if ev:
             ev.set()
@@ -328,6 +374,7 @@ class PtbFeed:
         self.store.load()
         self.log = logging.getLogger("polymarket_mcp.ptb.feed")
         self._task: asyncio.Task | None = None
+        self._watchdog_task: asyncio.Task | None = None
         self._ws: Any = None
         self._last_msg_at: float = 0.0
         self.last_twap_at: float = 0.0
@@ -342,72 +389,81 @@ class PtbFeed:
     def captured(self, t_start: int) -> PtbRecord | None:
         return self.store.get(t_start)
 
-    def _window_for_ts(self, dt: datetime) -> int | None:
-        epoch = int(dt.timestamp())
-        if epoch % 300 == 0:
-            return epoch
-        cand = (epoch // 300) * 300
-        # only treat if the point could be the PTB for that window
-        return cand
+    def opening_valid(self, t_start: int) -> bool:
+        """Whether the stored opening is eligible under this feed's policy."""
+        return self.store.opening_valid(t_start)
 
     async def run(self) -> None:
         from aiohttp import ClientSession, WSMsgType
         from aiohttp import WSServerHandshakeError as WSHandshakeError
 
+        if self.auth_failed or self.last_error == "ws_close_4008":
+            return
         self._running = True
         attempt = 0
-        while self._running:
-            try:
-                async with ClientSession() as session:
-                    try:
-                        async with session.ws_connect(WS_URL, heartbeat=25) as ws:
-                            self._ws = ws
-                            self._connected_at = time.time()
-                            self._last_msg_at = time.time()
-                            self.last_twap_at = 0.0
-                            attempt = 0
-                            # 1) auth (required for price.crypto.twap)
-                            await ws.send_json({
-                                "op": "auth", "rid": "a1",
-                                "auth": {
-                                    "apiKey": self.settings.api_key,
-                                    "secret": self.settings.api_secret,
-                                    "passphrase": self.settings.api_passphrase,
-                                },
-                            })
-                            # 2) subscribe
-                            await ws.send_json({
-                                "op": "subscribe", "rid": "s1",
-                                "subscriptions": [{
-                                    "channel": "price.crypto.twap",
-                                    "filter": {"symbol": "btcusd", "window_seconds": 60},
-                                }],
-                            })
-                            async for msg in ws:
-                                if msg.type == WSMsgType.TEXT:
-                                    await self._handle_text(msg.data)
-                                elif msg.type == WSMsgType.CLOSED:
-                                    self.log.info("ws closed", extra={"code": msg.data})
-                                    raise ConnectionError(f"closed {msg.data}")
-                                elif msg.type == WSMsgType.ERROR:
-                                    raise ConnectionError(str(msg.data))
-                    except WSHandshakeError as hs:
-                        raise ConnectionError(str(hs))
-                    finally:
-                        self.last_twap_at = 0.0
-            except asyncio.CancelledError:
-                raise
-            except PermissionError:
-                self._running = False
-                if self.last_error is None:
-                    self.auth_failed = True
-                    self.last_error = "permission_error"
-                self.log.error("ptb feed stopped: %s", self.last_error)
-            except Exception as exc:
-                delay = next_backoff(exc, attempt)
-                attempt += 1
-                self.log.warning("ptb feed reconnect in %.1fs: %s", delay, exc)
+        try:
+            while self._running:
+                try:
+                    async with ClientSession() as session, session.ws_connect(WS_URL, heartbeat=25) as ws:
+                        self._ws = ws
+                        self._connected_at = time.time()
+                        self._last_msg_at = time.time()
+                        # Authenticate and subscribe anew on each connection.
+                        await ws.send_json({
+                            "op": "auth", "rid": "a1",
+                            "auth": {
+                                "apiKey": self.settings.api_key,
+                                "secret": self.settings.api_secret,
+                                "passphrase": self.settings.api_passphrase,
+                            },
+                        })
+                        await ws.send_json({
+                            "op": "subscribe", "rid": "s1",
+                            "subscriptions": [{
+                                "channel": "price.crypto.twap",
+                                "filter": {"symbol": "btcusd", "window_seconds": 60},
+                            }],
+                        })
+                        close_code = None
+                        async for msg in ws:
+                            if msg.type == WSMsgType.TEXT:
+                                await self._handle_text(msg.data)
+                            elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING,
+                                              WSMsgType.CLOSED, WSMsgType.ERROR):
+                                if msg.type == WSMsgType.CLOSE or isinstance(msg.data, int):
+                                    close_code = msg.data
+                                break
+                        # aiohttp's iterator normally ends without yielding CLOSE.
+                        close_code = close_code or ws.close_code
+                        if close_code in (4001, 4008):
+                            self.auth_failed = close_code == 4001
+                            self.last_error = f"ws_close_{close_code}"
+                            raise PermissionError(self.last_error)
+                        raise ConnectionError(f"WebSocket EOF (close code {close_code})")
+                except asyncio.CancelledError:
+                    raise
+                except PermissionError:
+                    if self.last_error is None:
+                        self.auth_failed = True
+                        self.last_error = "permission_error"
+                    self.log.error("ptb feed stopped: %s", self.last_error)
+                    break
+                except Exception as exc:
+                    if self.last_twap_at:
+                        attempt = 0
+                    if isinstance(exc, WSHandshakeError):
+                        exc = ConnectionError(str(exc))
+                    delay = next_backoff(exc, attempt)
+                    attempt += 1
+                    self.log.warning("ptb feed reconnect in %.1fs: %s", delay, exc)
+                finally:
+                    self._ws = None
+                    self.last_twap_at = 0.0
                 await asyncio.sleep(delay)
+        finally:
+            self._running = False
+            if self._watchdog_task is not None:
+                self._watchdog_task.cancel()
 
     async def _handle_text(self, raw: str) -> None:
         try:
@@ -430,97 +486,55 @@ class PtbFeed:
                 raise PermissionError(f"polybolt {code}")
             return
         if obj.get("channel") == "price.crypto.twap":
-            self._last_msg_at = time.time()
-            payload = obj.get("payload") or {}
-            points = parse_twap_payload(payload)
-            snapshot = bool(obj.get("snapshot"))
-            # count dropped/seq gaps (seq resets per connection+channel)
-            # we do not enforce strict increment; just track changes
             now = time.time()
-            for p in points:
+            self._last_msg_at = now
+            payload = obj.get("payload") or {}
+            snapshot = bool(obj.get("snapshot"))
+            points = []
+            for p in parse_twap_payload(payload):
                 try:
                     pt = PtbPoint(
-                        value=Decimal(str(p["value"])),
+                        value=Decimal(p["value"]),
                         timestamp=parse_rfc3339(p["timestamp"]),
-                        raw_ts=str(p["timestamp"]),
+                        raw_ts=p["timestamp"],
                     )
-                except Exception:
+                except (InvalidOperation, ValueError, TypeError, OverflowError, OSError):
                     self._dropped += 1
                     continue
-                if pt.value.is_finite() and pt.value > 0 and pt.timestamp.timestamp() <= now:
-                    self.last_twap_at = max(self.last_twap_at, pt.timestamp.timestamp())
+                if not _positive_price(pt.value) or pt.timestamp.timestamp() > now:
+                    self._dropped += 1
+                    continue
+                points.append(pt)
+            for pt in sorted(points, key=lambda point: point.timestamp):
+                self.last_twap_at = max(self.last_twap_at, pt.timestamp.timestamp())
                 self._pending_points.append(pt)
                 self._maybe_capture(pt, snapshot=snapshot, received_at=now)
-            self._last_msg_at = now
 
     def _maybe_capture(self, pt: PtbPoint, *, snapshot: bool, received_at: float) -> None:
-        window = self._window_for_ts(pt.timestamp)
-        if window is None:
+        epoch = pt.timestamp.timestamp()
+        window = current_window_start(epoch)
+        if not pt.timestamp.microsecond and epoch == window:
+            previous = self.store.get(window - 300)
+            if previous is not None and previous.close_ptb is None:
+                self.store.put(replace(previous, close_ptb=pt.value, close_ts=pt.timestamp.isoformat()))
+
+        if not _valid_opening_timestamp(pt.timestamp, window, self.store.max_opening_offset):
+            return
+        if self.opening_valid(window):
             return
         existing = self.store.get(window)
-        if existing is not None and existing.status == "captured":
-            self._maybe_update_close(existing, pt, window, received_at)
-            return
-
-        epoch = int(pt.timestamp.timestamp())
-        offset = epoch - window
-        if not snapshot:
-            # LIVE update: capture the FIRST live point at/after window start.
-            # PolyBolt emits a point exactly at t_start (verified window
-            # 1794043200: offset 0). So offset ~0 expected; we accept any
-            # non-negative offset because live cadence is 1/s and capture
-            # must beat the race.
-            if offset < 0:
-                return
-            record = PtbRecord(
-                t_start=window,
-                slug=window_slug(window),
-                ptb=pt.value,
-                point_timestamp=pt.timestamp,
-                source="polybolt:price.crypto.twap",
-                received_at=received_at,
-                reconstructed_from_snapshot=False,
-                status="captured",
-            )
-            self.store.put(record)
-        else:
-            # SNAPSHOT: only reconstruct if a snapshot point is within
-            # SNAPSHOT_MAX_OFFSET_S of the window start. Otherwise the
-            # window is UNAVAILABLE for this feed instance (never invent PTB).
-            if offset < 0 or offset > SNAPSHOT_MAX_OFFSET_S:
-                return
-            record = PtbRecord(
-                t_start=window,
-                slug=window_slug(window),
-                ptb=pt.value,
-                point_timestamp=pt.timestamp,
-                source="polybolt:price.crypto.twap",
-                received_at=received_at,
-                reconstructed_from_snapshot=True,
-                status="captured",
-            )
-            self.store.put(record)
-
-    def _maybe_update_close(self, record: PtbRecord, pt: PtbPoint, window: int,
-                            received_at: float) -> None:
-        epoch = int(pt.timestamp.timestamp())
-        if epoch < window or epoch >= window + 300:
-            return
-        if record.point_timestamp is not None:
-            open_epoch = int(record.point_timestamp.timestamp())
-            if epoch <= open_epoch:
-                return
-        if record.close_ts is not None:
-            try:
-                prior = int(parse_rfc3339(record.close_ts).timestamp())
-            except (ValueError, TypeError):
-                prior = -1
-            if epoch <= prior:
-                return
-        record.close_ptb = pt.value
-        record.close_ts = pt.timestamp.isoformat()
-        record.received_at = received_at
-        self.store.put(record)
+        self.store.put(PtbRecord(
+            t_start=window,
+            slug=window_slug(window),
+            ptb=pt.value,
+            point_timestamp=pt.timestamp,
+            source="polybolt:price.crypto.twap",
+            received_at=received_at,
+            reconstructed_from_snapshot=snapshot,
+            status="captured",
+            close_ptb=existing.close_ptb if existing is not None else None,
+            close_ts=existing.close_ts if existing is not None else None,
+        ))
 
     def dropped_count(self) -> int:
         return self._dropped
@@ -546,19 +560,23 @@ class PtbFeed:
                     await self._ws.close()
 
     def start(self) -> None:
-        if self.auth_failed:
+        if (self.auth_failed or self.last_error == "ws_close_4008" or self._running
+                or (self._task is not None and not self._task.done())):
             return
         self._task = asyncio.create_task(self.run(), name="ptb-feed")
-        asyncio.create_task(self.stall_watchdog(), name="ptb-stall-watchdog")
+        self._watchdog_task = asyncio.create_task(self.stall_watchdog(), name="ptb-stall-watchdog")
 
     async def stop(self) -> None:
         self._running = False
-        if self._task:
-            self._task.cancel()
+        tasks = tuple(task for task in (self._task, self._watchdog_task) if task is not None)
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             try:
-                await self._task
+                await task
             except asyncio.CancelledError:
                 pass
+        self._task = self._watchdog_task = None
 
 
 # --------------------------------------------------------------------------
