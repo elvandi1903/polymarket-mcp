@@ -249,5 +249,61 @@ def test_socket_eof_backs_off_and_clears_pending_outliers(monkeypatch, source):
     assert source not in engine._ws
 
 
+@pytest.mark.parametrize("source", ["binance", "coinbase"])
+def test_backoff_counts_failed_handshakes_and_resets_on_accepted_trade(monkeypatch, source):
+    engine = LiveMarketDataEngine("BTCUSDT", "BTC-USD")
+    now = 20_000
+    attempts = []
+    monkeypatch.setattr(market_data, "_now_ms", lambda: now)
+
+    def trade(price, timestamp, seq):
+        if source == "binance":
+            payload = {"e": "trade", "s": "BTCUSDT", "p": price, "T": timestamp, "u": seq}
+        else:
+            payload = {"type": "ticker", "product_id": "BTC-USD", "price": price,
+                       "timestamp": timestamp, "sequence": seq}
+        return SimpleNamespace(type=WSMsgType.TEXT, data=json.dumps(payload))
+
+    connections = iter([
+        None, None, [trade("100", 1, 1)], [trade("100", now, 2)],
+        [trade("100", now, 2)], None,
+    ])
+
+    class Socket:
+        def __init__(self, messages):
+            self.messages = messages
+
+        async def send_str(self, _payload):
+            pass
+
+        async def __aiter__(self):
+            for message in self.messages:
+                yield message
+
+    @asynccontextmanager
+    async def connect(*_args, **_kwargs):
+        messages = next(connections)
+        if messages is None:
+            raise OSError("test connect failure")
+        yield Socket(messages)
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace(ws_connect=connect)
+
+    async def sleep(attempt):
+        attempts.append(attempt)
+        if len(attempts) == 6:
+            engine._running = False
+
+    monkeypatch.setattr(aiohttp, "ClientSession", session)
+    monkeypatch.setattr(market_data, "asyncio", SimpleNamespace(CancelledError=asyncio.CancelledError, sleep=sleep))
+    monkeypatch.setattr(engine, "_backoff", lambda attempt: attempt)
+    engine._running = True
+    asyncio.run(getattr(engine, f"_loop_{source}")())
+    assert attempts == [1, 2, 3, 1, 2, 3]
+    assert getattr(engine, source).reconnections == 3
+
+
 def test_reconnect_backoff_stays_capped_after_many_reconnects():
     assert 0 <= LiveMarketDataEngine._backoff(1_024) <= 30

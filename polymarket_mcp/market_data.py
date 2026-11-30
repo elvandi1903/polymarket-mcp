@@ -313,6 +313,7 @@ class LiveMarketDataEngine:
         from aiohttp import ClientSession, WSMsgType
         from aiohttp import WSServerHandshakeError as WSHandshakeError
 
+        failures = 0
         while self._running:
             try:
                 async with ClientSession() as s:
@@ -327,7 +328,11 @@ class LiveMarketDataEngine:
                                     if pt is None:
                                         self.binance.dropped_parse += 1
                                         continue
+                                    previous_ts, previous_seq = self.binance.last_event_ms, self.binance.last_sequence
                                     self.binance.ingest(pt)
+                                    if (not pt.is_stale and not pt.is_outlier and pt.timestamp_ms >= previous_ts
+                                            and (pt.sequence is None or previous_seq is None or pt.sequence > previous_seq)):
+                                        failures = 0
                                 elif msg.type == WSMsgType.ERROR:
                                     raise ConnectionError(str(msg.data))
                             raise ConnectionError("binance closed")
@@ -339,7 +344,8 @@ class LiveMarketDataEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                delay = self._backoff(self.binance.reconnections)
+                failures += 1
+                delay = self._backoff(failures)
                 self.log.warning("binance reconnect in %.1fs: %s", delay, exc)
                 await asyncio.sleep(delay)
 
@@ -347,6 +353,7 @@ class LiveMarketDataEngine:
         from aiohttp import ClientSession, WSMsgType
         from aiohttp import WSServerHandshakeError as WSHandshakeError
 
+        failures = 0
         while self._running:
             try:
                 async with ClientSession() as s:
@@ -366,7 +373,11 @@ class LiveMarketDataEngine:
                                     if pt is None:
                                         self.coinbase.dropped_parse += 1
                                         continue
+                                    previous_ts, previous_seq = self.coinbase.last_event_ms, self.coinbase.last_sequence
                                     self.coinbase.ingest(pt)
+                                    if (not pt.is_stale and not pt.is_outlier and pt.timestamp_ms >= previous_ts
+                                            and (pt.sequence is None or previous_seq is None or pt.sequence > previous_seq)):
+                                        failures = 0
                                 elif msg.type == WSMsgType.ERROR:
                                     raise ConnectionError(str(msg.data))
                             raise ConnectionError("coinbase closed")
@@ -378,7 +389,8 @@ class LiveMarketDataEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                delay = self._backoff(self.coinbase.reconnections)
+                failures += 1
+                delay = self._backoff(failures)
                 self.log.warning("coinbase reconnect in %.1fs: %s", delay, exc)
                 await asyncio.sleep(delay)
 
